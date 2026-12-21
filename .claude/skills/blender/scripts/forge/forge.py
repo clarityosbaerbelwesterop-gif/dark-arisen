@@ -20,6 +20,7 @@ import bpy  # first: the bpy wheel provides bmesh and mathutils
 import bmesh
 import numpy as np
 from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', '..'))
 ASSETS = os.path.join(ROOT, 'Engine', 'O3DE', 'DarkArisen', 'Assets')
@@ -248,6 +249,40 @@ def slab(name, c, half, rot=(0, 0, 0)):
     return ob, np.array(m.inverted()), np.array(half)
 
 
+def shell(name, origin, axes, radius, x_range, b_range, n=(36, 28), thick=0.02):
+    """A curved plate of armour: origin + x*ex + radius(x, b) * (cos b * ez + sin b * ey) for x in x_range and b from
+    b_range(x)[0] to b_range(x)[1]. Pauldrons, their lames, greaves, hoops, broken cuirass pieces: the outline is wherever
+    b_range puts it, so a broken or notched edge is a smooth curve, not a stair of cut faces. Solidified inward."""
+    ex, ey, ez = (np.array(a, float) for a in axes)
+    o = np.array(origin, float)
+    nx, nb = n
+    verts = []
+    for x in np.linspace(x_range[0], x_range[1], nx):
+        b0, b1 = b_range(x)
+        for b in np.linspace(b0, b1, nb):
+            verts.append(o + ex * x + radius(x, b) * (math.cos(b) * ez + math.sin(b) * ey))
+    faces = [(i * nb + j, i * nb + j + 1, (i + 1) * nb + j + 1, (i + 1) * nb + j) for i in range(nx - 1) for j in range(nb - 1)]
+    ob = new_obj(name, verts, faces)
+    sol = ob.modifiers.new('thick', 'SOLIDIFY')
+    sol.thickness = thick
+    sol.offset = -1.0
+    sol.use_even_offset = True
+    apply_modifier(ob, sol)
+    return ob
+
+
+def frame_matrix(c, ax, ay, az):
+    """The matrix taking local x, y, z to the axes ax, ay, az at c."""
+    return Matrix(((ax[0], ay[0], az[0], c[0]), (ax[1], ay[1], az[1], c[1]), (ax[2], ay[2], az[2], c[2]), (0, 0, 0, 1)))
+
+
+def blob_in(name, c, axes, r, seg=24):
+    """An ellipsoid with its radii along the given axes (a skull bowed with its head, a fist turned with its arm)."""
+    ob = blob(name, (0, 0, 0), r, seg=seg)
+    ob.data.transform(frame_matrix(c, *axes))
+    return ob
+
+
 def box_mask(p, inv, half, feather=0.04):
     """1 inside the slab given by slab()'s matrix and half sizes, falling to 0 over feather metres outside it."""
     q = p @ inv[:3, :3].T + inv[:3, 3]
@@ -271,8 +306,10 @@ def fuse(name, objs, voxel, smooth=6):
     return ob
 
 
-def subdivide(ob, levels):
+def subdivide(ob, levels, simple=False):
+    """simple keeps the shape exactly (a feather's blade must not shrink away from the cage its maps are baked from)."""
     m = ob.modifiers.new('sub', 'SUBSURF')
+    m.subdivision_type = 'SIMPLE' if simple else 'CATMULL_CLARK'
     m.levels = levels
     m.render_levels = levels
     apply_modifier(ob, m)
@@ -368,11 +405,119 @@ def cells(p, crack=0.08):
     return smoothstep(0.0, 0.55, edge), 1.0 - smoothstep(0.0, crack, edge), cid
 
 
+def polyline(p, pts):
+    """Distance from the points p to a polyline, and the arc length along it to the nearest point."""
+    best, arc, run = np.full(len(p), 1e9), np.zeros(len(p)), 0.0
+    for a, b in zip(pts[:-1], pts[1:]):
+        a, b = np.array(a, float), np.array(b, float)
+        ab = b - a
+        ln = float(np.linalg.norm(ab))
+        f = np.clip(((p - a) @ ab) / (ln * ln), 0, 1)
+        d = np.linalg.norm(p - (a + f[:, None] * ab), axis=1)
+        near = d < best
+        best, arc = np.where(near, d, best), np.where(near, run + f * ln, arc)
+        run += ln
+    return best, arc
+
+
+def limb_coords(p, pts, outward):
+    """Distance to a limb's axis, arc length along it, and the angle round it (0 facing outward; the seam faces away)."""
+    best, arc, ang, run = np.full(len(p), 1e9), np.zeros(len(p)), np.zeros(len(p)), 0.0
+    for a, b in zip(pts[:-1], pts[1:]):
+        a, b = np.array(a, float), np.array(b, float)
+        ab = b - a
+        ln = float(np.linalg.norm(ab))
+        f = ab / ln
+        u = outward - f * (f @ outward)
+        u /= np.linalg.norm(u)
+        v = np.cross(f, u)
+        t = np.clip(((p - a) @ ab) / (ln * ln), 0, 1)
+        rel = p - (a + t[:, None] * ab)
+        d = np.linalg.norm(rel, axis=1)
+        near = d < best
+        best, arc, ang = np.where(near, d, best), np.where(near, run + t * ln, arc), np.where(near, np.arctan2(rel @ v, rel @ u), ang)
+        run += ln
+    return best, arc, ang
+
+
+def hexcells(x, y, size):
+    """Hexagonal cells on a plane (pointy-top, circumradius size): 1 at a cell's centre falling to 0 at its edge, two random
+    values per cell, and the point's offset from its cell's centre (basalt column ends, scutes, feathers laid as scales)."""
+    cx, cz = (math.sqrt(3) / 3 * x - y / 3) / size, (2 / 3 * y) / size
+    cy = -cx - cz
+    rx, ry, rz = np.round(cx), np.round(cy), np.round(cz)
+    dx, dy, dz = np.abs(rx - cx), np.abs(ry - cy), np.abs(rz - cz)
+    fx = (dx > dy) & (dx > dz)
+    fy = ~fx & (dy > dz)
+    rx = np.where(fx, -ry - rz, rx)
+    ry = np.where(fy, -rx - rz, ry)
+    rz = np.where(~fx & ~fy, -rx - ry, rz)
+    px, py = x - size * math.sqrt(3) * (rx + rz / 2), y - size * 1.5 * rz
+    d = np.maximum(np.abs(px), np.maximum(np.abs(0.5 * px + 0.866 * py), np.abs(-0.5 * px + 0.866 * py)))
+    h = _hash(np.stack([rx, rz, np.zeros_like(rx)], -1))
+    return np.clip(1 - d / (size * 0.866), 0, 1), h[..., 0], h[..., 1], px / size, py / size
+
+
 def set_attr(ob, name, rgb):
     me = ob.data
     at = me.color_attributes.get(name) or me.color_attributes.new(name, 'FLOAT_COLOR', 'POINT')
     rgba = np.concatenate([np.clip(rgb, 0, 1), np.ones((len(rgb), 1))], 1).astype(np.float32)
     at.data.foreach_set('color', rgba.ravel())
+
+
+def get_attr(ob, name):
+    """A colour attribute set by set_attr, as (n, 3); subdivision carries it, interpolated, onto the new vertices."""
+    a = np.empty(len(ob.data.vertices) * 4, np.float32)
+    ob.data.color_attributes[name].data.foreach_get('color', a)
+    return a.reshape(-1, 4)[:, :3].astype(np.float64)
+
+
+def set_floats(ob, name, values):
+    """A float per vertex (a feather's place along and across itself), carried through joins and subdivision."""
+    at = ob.data.attributes.get(name) or ob.data.attributes.new(name, 'FLOAT', 'POINT')
+    at.data.foreach_set('value', np.asarray(values, np.float32))
+
+
+def floats(ob, name):
+    a = np.empty(len(ob.data.vertices), np.float32)
+    ob.data.attributes[name].data.foreach_get('value', a)
+    return a.astype(np.float64)
+
+
+def strip(ob, names):
+    """Drop working attributes so that nothing but the mesh and its maps goes into the export."""
+    for nm in names:
+        at = ob.data.attributes.get(nm)
+        if at:
+            ob.data.attributes.remove(at)
+    return ob
+
+
+def bvh(objs):
+    """A BVH over the surfaces of objects (the forge bakes every transform into the mesh, so local is world)."""
+    verts, polys = [], []
+    for o in objs:
+        base = len(verts)
+        verts.extend(v.co.copy() for v in o.data.vertices)
+        polys.extend([base + i for i in p.vertices] for p in o.data.polygons)
+    return BVHTree.FromPolygons(verts, polys)
+
+
+def surface_distance(tree, p):
+    """Distance from each point to the nearest surface in the tree."""
+    out = np.empty(len(p))
+    for i, q in enumerate(p):
+        out[i] = tree.find_nearest(Vector(q))[3]
+    return out
+
+
+def region_weights(skin, groups, soft=0.05):
+    """Which of the forms fused into a skin each of its vertices came from, as soft weights summing to 1 (a voxel fuse forgets
+    its parts; the paint has to know a wing from a flank). groups: list of lists of the parts, BVH'd before the fuse."""
+    q = co(skin)
+    d = np.stack([surface_distance(t, q) for t in groups], 1)
+    w = np.exp(-(d - d.min(1, keepdims=True)) / soft)
+    return w / w.sum(1, keepdims=True)
 
 
 def mix(a, b, t):
@@ -479,7 +624,8 @@ def retopo(high_base, name, tris, angle=66.0, margin=0.004):
 
 
 def bake_maps(high, low, size, extrusion, ao_samples=24, tmp=None):
-    """Normal, AO, colour ('Col') and roughness ('Rough', red channel) from high to low. Returns (base, normal, orm) images."""
+    """Normal, AO, colour ('Col'), roughness ('Rough', red channel) and, where painted, metal ('Metal') and emission ('Emit')
+    from high to low. Returns (base, normal, orm[, emit]) images."""
     sc = bpy.context.scene
     sc.render.engine = 'CYCLES'
     sc.cycles.device = 'CPU'
@@ -509,6 +655,11 @@ def bake_maps(high, low, size, extrusion, ao_samples=24, tmp=None):
     em.node_tree.nodes['attr'].attribute_name = 'Rough'
     rough = run('EMIT', 'rough', 1, 'Non-Color', size // 2)
 
+    metal = None
+    if high.data.color_attributes.get('Metal'):
+        em.node_tree.nodes['attr'].attribute_name = 'Metal'
+        metal = run('EMIT', 'metal', 1, 'Non-Color', size // 2)
+
     emit = None
     if high.data.color_attributes.get('Emit'):
         em.node_tree.nodes['attr'].attribute_name = 'Emit'
@@ -526,7 +677,7 @@ def bake_maps(high, low, size, extrusion, ao_samples=24, tmp=None):
     packed = np.ones_like(o)
     packed[..., 0] = np.clip(o[..., 0] * 1.15, 0, 1)
     packed[..., 1] = r[..., 0]
-    packed[..., 2] = 0.0
+    packed[..., 2] = px(metal)[..., 0] if metal else 0.0
     orm.pixels.foreach_set(packed.ravel())
     for img in (base, normal, orm) + ((emit,) if emit else ()):
         if tmp:
@@ -538,23 +689,27 @@ def bake_maps(high, low, size, extrusion, ao_samples=24, tmp=None):
     return (base, normal, orm, emit) if emit else (base, normal, orm)
 
 
-def bake_part(low, material, paint, size=1024, levels=2, extrusion=0.012, tmp=None, emit_strength=1.0, two_sided=False):
+def bake_part(low, material, paint, size=1024, levels=2, extrusion=0.012, tmp=None, emit_strength=1.0, two_sided=False, simple=False):
     """A hard part (teeth, an eye, horns) with maps of its own: the part subdivided, sculpted and painted is its high-poly.
-    paint(points, normals) returns (displacement or None, colour (n, 3), roughness (n,))."""
+    paint(points, normals[, high]) returns (displacement or None, colour (n, 3), roughness (n,)[, emission (n, 3) or None
+    [, metal (n,)]]); a paint that takes the high-poly too can read the attributes its parts carried (set_floats)."""
     activate(low)
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
     bpy.ops.uv.smart_project(angle_limit=math.radians(66), island_margin=0.01)
     bpy.ops.object.mode_set(mode='OBJECT')
-    high = subdivide(duplicate(low, low.name + '_high'), levels)
-    painted = paint(co(high), normals(high))
+    high = subdivide(duplicate(low, low.name + '_high'), levels, simple)
+    q, nq = co(high), normals(high)
+    painted = paint(q, nq, high) if paint.__code__.co_argcount > 2 else paint(q, nq)
     h, col, rough = painted[:3]
     if h is not None:
         push(high, h)
     set_attr(high, 'Col', col)
     set_attr(high, 'Rough', np.repeat(np.clip(rough, 0.03, 1.0)[:, None], 3, 1))
-    if len(painted) > 3:
+    if len(painted) > 3 and painted[3] is not None:
         set_attr(high, 'Emit', painted[3])
+    if len(painted) > 4 and painted[4] is not None:
+        set_attr(high, 'Metal', np.repeat(np.clip(painted[4], 0.0, 1.0)[:, None], 3, 1))
     maps = bake_maps(high, low, size, extrusion, 8, tmp)
     bpy.data.objects.remove(high)
     return assign(low, game_material(material, *maps[:3], emit=maps[3] if len(maps) > 3 else None, emit_strength=emit_strength, two_sided=two_sided))
@@ -577,8 +732,10 @@ def export_gltf(out_dir, name, objs):
 
 # ------------------------------------------------------------------ presentation
 
-def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), relief=0.5, columns=None):
-    """An arena to judge the creature in: wet ground, mist, a dim sky."""
+def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), relief=0.5, columns=None, lava=None, peak=None, nest=None):
+    """An arena to judge the creature in: wet ground, mist, a dim sky. lava=(x, y, radius) sinks a pit of molten rock into it;
+    peak=(x, y, rx, ry, drop) makes the ground a summit platform falling away on every side into a sea of cloud;
+    nest=(x, y, radius) heaps a nest of charred branches and old bones on it."""
     sc = bpy.context.scene
     w = bpy.data.worlds.new('stage')
     sc.world = w
@@ -600,11 +757,30 @@ def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), r
     g.name = 'stage_ground'
     p = co(g)
     p[:, 2] = ((fbm(p * 0.35, 5) - 0.5) * 0.5 + (fbm(p * 2.2, 3) - 0.5) * 0.05) * relief / 0.5
+    if lava:
+        d = np.hypot(p[:, 0] - lava[0], p[:, 1] - lava[1])
+        p[:, 2] += smoothstep(lava[2] + 4.0, lava[2] + 1.2, d) * smoothstep(lava[2] - 0.6, lava[2] + 1.2, d) * 0.35   # a lip of cooled rock
+        p[:, 2] -= smoothstep(lava[2] + 0.6, lava[2] - 0.8, d) * 1.6                                                 # and the pit
+    if peak:
+        cx, cy, rx, ry, drop = peak
+        ang = np.arctan2(p[:, 1] - cy, p[:, 0] - cx)
+        ring = np.stack([np.cos(ang) * 2.5, np.sin(ang) * 2.5, np.zeros_like(ang)], 1)
+        rim = 1.0 + 0.09 * np.sin(3 * ang + 1.3) + 0.05 * np.sin(7 * ang + 0.4) + (fbm(ring, 3) - 0.5) * 0.22
+        d = np.hypot((p[:, 0] - cx) / rx, (p[:, 1] - cy) / ry) / rim
+        p[:, 2] += smoothstep(0.55, 1.0, d) * smoothstep(1.08, 1.0, d) * 1.2 * (fbm(p * 0.5 + 3.0, 3) + 0.3)   # a broken lip of rock
+        p[:, 2] -= smoothstep(1.0, 1.22, d) * drop * (0.85 + 0.3 * fbm(p * 0.2, 2))                           # then the drop
     set_co(g, p)
+    if lava:
+        lava_pit(lava)
+    if peak:
+        cloud_sea(-0.45 * peak[4], peak)
+    if nest:
+        heap_nest(nest)
     gm = bpy.data.materials.new('stage_ground')
     gm.use_nodes = True
     b = gm.node_tree.nodes['Principled BSDF']
-    scan = {'mud': 'brown_mud_02', 'rock': 'rock_face_03', 'ash': 'rock_face_03', 'obsidian': 'rock_face_03', 'forest': 'forrest_ground_01'}[ground]
+    scan = {'mud': 'brown_mud_02', 'rock': 'rock_face_03', 'basalt': 'rock_face_03', 'ash': 'rock_face_03', 'obsidian': 'rock_face_03',
+            'forest': 'forrest_ground_01'}[ground]
     base = os.path.join(ASSETS, 'Art', 'Scanned', scan, scan + '_diff_2k.jpg')
     nor = os.path.join(ASSETS, 'Art', 'Scanned', scan, scan + '_nor_gl_2k.jpg')
     if os.path.exists(base):
@@ -612,19 +788,26 @@ def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), r
         tc = nt2.nodes.new('ShaderNodeTexCoord')
         mp = nt2.nodes.new('ShaderNodeMapping'); mp.inputs['Scale'].default_value = (0.25, 0.25, 0.25)
         tb = nt2.nodes.new('ShaderNodeTexImage'); tb.image = bpy.data.images.load(base)
+        if peak:
+            tb.projection = 'BOX'      # the cliffs would smear a flat projection
+            tb.projection_blend = 0.3
         nt2.links.new(tc.outputs['Object'], mp.inputs['Vector'])
         nt2.links.new(mp.outputs['Vector'], tb.inputs['Vector'])
         dark = nt2.nodes.new('ShaderNodeMix'); dark.data_type = 'RGBA'; dark.blend_type = 'MULTIPLY'; dark.inputs['Factor'].default_value = 1.0
-        dark.inputs['B'].default_value = {'ash': (0.12, 0.11, 0.11, 1), 'obsidian': (0.03, 0.03, 0.035, 1)}.get(ground, (0.45, 0.45, 0.45, 1))
+        dark.inputs['B'].default_value = {'ash': (0.12, 0.11, 0.11, 1), 'basalt': (0.05, 0.05, 0.055, 1),
+                                          'obsidian': (0.03, 0.03, 0.035, 1)}.get(ground, (0.45, 0.45, 0.45, 1))
         nt2.links.new(tb.outputs['Color'], dark.inputs['A'])
         nt2.links.new(dark.outputs['Result'], b.inputs['Base Color'])
         if os.path.exists(nor):
             tn = nt2.nodes.new('ShaderNodeTexImage'); tn.image = bpy.data.images.load(nor); tn.image.colorspace_settings.name = 'Non-Color'
+            if peak:
+                tn.projection = 'BOX'
+                tn.projection_blend = 0.3
             nm = nt2.nodes.new('ShaderNodeNormalMap'); nm.inputs['Strength'].default_value = 1.5
             nt2.links.new(mp.outputs['Vector'], tn.inputs['Vector'])
             nt2.links.new(tn.outputs['Color'], nm.inputs['Color'])
             nt2.links.new(nm.outputs['Normal'], b.inputs['Normal'])
-    b.inputs['Roughness'].default_value = {'mud': 0.28, 'obsidian': 0.12}.get(ground, 0.7)
+    b.inputs['Roughness'].default_value = {'mud': 0.28, 'obsidian': 0.12, 'basalt': 0.92}.get(ground, 0.7)
     g.data.materials.append(gm)
     for poly in g.data.polygons:
         poly.use_smooth = True
@@ -665,10 +848,10 @@ def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), r
             pl.rotation_euler = (0, 0, a)
             pl.data.materials.append(cm)
     if fog > 0:
-        bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 14))
+        bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 14 if not peak else -6))
         f = bpy.context.object
         f.name = 'stage_fog'
-        f.scale = (120, 120, 30)
+        f.scale = (120, 120, 30) if not peak else (700, 700, 70)    # over a summit, the haze has to reach the cloud sea
         fm = bpy.data.materials.new('stage_fog')
         fm.use_nodes = True
         nt3 = fm.node_tree
@@ -680,6 +863,161 @@ def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), r
         o = nt3.nodes.new('ShaderNodeOutputMaterial')
         nt3.links.new(vs.outputs[0], o.inputs['Volume'])
         f.data.materials.append(fm)
+
+
+def lava_pit(lava):
+    """Molten rock in a pit: a crust of cooled plates drifting on it, the light in the cracks between them."""
+    bpy.ops.mesh.primitive_circle_add(vertices=96, radius=lava[2] + 1.0, fill_type='NGON', location=(lava[0], lava[1], -0.75))
+    pit = bpy.context.object
+    pit.name = 'stage_lava'
+    m = bpy.data.materials.new('stage_lava')
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes['Principled BSDF']
+    tc = nt.nodes.new('ShaderNodeTexCoord')
+    mp = nt.nodes.new('ShaderNodeMapping'); mp.inputs['Scale'].default_value = (0.55, 0.55, 0.55)
+    wn = nt.nodes.new('ShaderNodeTexNoise'); wn.inputs['Scale'].default_value = 0.6; wn.inputs['Detail'].default_value = 3.0
+    vo = nt.nodes.new('ShaderNodeTexVoronoi'); vo.feature = 'DISTANCE_TO_EDGE'; vo.inputs['Scale'].default_value = 1.0
+    ad = nt.nodes.new('ShaderNodeVectorMath'); ad.operation = 'ADD'
+    nt.links.new(tc.outputs['Object'], mp.inputs['Vector'])
+    nt.links.new(mp.outputs['Vector'], ad.inputs[0])
+    nt.links.new(wn.outputs['Color'], ad.inputs[1])
+    nt.links.new(ad.outputs['Vector'], vo.inputs['Vector'])
+    ramp = nt.nodes.new('ShaderNodeValToRGB')
+    ramp.color_ramp.elements[0].position = 0.0
+    ramp.color_ramp.elements[0].color = (1.0, 0.62, 0.16, 1)
+    ramp.color_ramp.elements[1].position = 0.09
+    ramp.color_ramp.elements[1].color = (0.0, 0.0, 0.0, 1)
+    nt.links.new(vo.outputs['Distance'], ramp.inputs['Fac'])
+    nt.links.new(ramp.outputs['Color'], b.inputs['Emission Color'])
+    b.inputs['Emission Strength'].default_value = 14.0
+    b.inputs['Base Color'].default_value = (0.02, 0.015, 0.013, 1)
+    b.inputs['Roughness'].default_value = 0.75
+    pit.data.materials.append(m)
+    return pit
+
+
+def cumulus(p, scale, amp, octaves=(1.0, 2.3, 5.1, 11.0)):
+    """Cauliflower billows: at every scale a field of rounded domes (the square root of a noise above its middle), the smaller
+    the scale the lower the dome, so that big billows carry smaller ones on their flanks, as cumulus does."""
+    h = np.zeros(len(p))
+    for k, f in enumerate(octaves):
+        h += np.sqrt(np.clip(fbm(p * (scale * f) + 13.0 * k, 2) - 0.45, 0.0, None)) * amp / f ** 0.8
+    return h
+
+
+def cloud_sea(z, peak=None):
+    """The cloud deck below a summit: billowing tops round a base at height z, bright where the sky lights them and grey in
+    their troughs; pressed down under the platform of peak=(x, y, rx, ry, drop) so that no billow breaks through it, and far
+    off, towers of cumulus standing over the horizon."""
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=300, y_subdivisions=300, size=1200, location=(0, 0, 0))
+    sea = bpy.context.object
+    sea.name = 'stage_clouds'
+    p = co(sea)
+    p[:, 2] = z + cumulus(p, 0.004, 16.0)
+    if peak:
+        d = np.hypot((p[:, 0] - peak[0]) / peak[2], (p[:, 1] - peak[1]) / peak[3])
+        p[:, 2] -= smoothstep(1.5, 1.05, d) * 30.0
+        far = np.hypot(p[:, 0] - peak[0], p[:, 1] - peak[1])
+        towers = smoothstep(0.48, 0.6, fbm(p * 0.0025 + 5.0, 2)) * smoothstep(160.0, 380.0, far)
+        p[:, 2] += towers * cumulus(p, 0.003, 45.0)
+    set_co(sea, p)
+    for f in sea.data.polygons:
+        f.use_smooth = True
+    m = bpy.data.materials.new('stage_clouds')
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes['Principled BSDF']
+    tc = nt.nodes.new('ShaderNodeTexCoord')
+    big = nt.nodes.new('ShaderNodeTexNoise'); big.inputs['Scale'].default_value = 0.02; big.inputs['Detail'].default_value = 8.0
+    big.inputs['Roughness'].default_value = 0.62
+    nt.links.new(tc.outputs['Object'], big.inputs['Vector'])
+    ramp = nt.nodes.new('ShaderNodeValToRGB')
+    ramp.color_ramp.elements[0].position = 0.4
+    ramp.color_ramp.elements[0].color = (0.3, 0.33, 0.38, 1)
+    ramp.color_ramp.elements[1].position = 0.78
+    ramp.color_ramp.elements[1].color = (0.82, 0.84, 0.88, 1)
+    nt.links.new(big.outputs['Fac'], ramp.inputs['Fac'])
+    sep = nt.nodes.new('ShaderNodeSeparateXYZ')                     # grey in the troughs, lit white on the tops
+    nt.links.new(tc.outputs['Object'], sep.inputs['Vector'])
+    mr = nt.nodes.new('ShaderNodeMapRange')
+    mr.inputs['From Min'].default_value, mr.inputs['From Max'].default_value = z - 2.0, z + 30.0
+    mr.inputs['To Min'].default_value, mr.inputs['To Max'].default_value = 0.45, 1.0
+    nt.links.new(sep.outputs['Z'], mr.inputs['Value'])
+    lit = nt.nodes.new('ShaderNodeMix'); lit.data_type = 'RGBA'; lit.blend_type = 'MULTIPLY'; lit.inputs['Factor'].default_value = 1.0
+    nt.links.new(ramp.outputs['Color'], lit.inputs['A'])
+    nt.links.new(mr.outputs['Result'], lit.inputs['B'])
+    nt.links.new(lit.outputs['Result'], b.inputs['Base Color'])
+    bump = nt.nodes.new('ShaderNodeBump'); bump.inputs['Strength'].default_value = 0.5; bump.inputs['Distance'].default_value = 4.0
+    nt.links.new(big.outputs['Fac'], bump.inputs['Height'])
+    nt.links.new(bump.outputs['Normal'], b.inputs['Normal'])
+    b.inputs['Roughness'].default_value = 1.0
+    sea.data.materials.append(m)
+    return sea
+
+
+def heap_nest(nest, seed=11):
+    """A nest of charred branches and old bones heaped in a ring round a hollow (the Peak Nest)."""
+    cx, cy, r = nest
+    rnd = np.random.default_rng(seed)
+    wood, bones = [], []
+    for k in range(170):
+        a = rnd.uniform(0, 2 * math.pi)
+        rr = r * rnd.uniform(0.45, 1.1)
+        wall = 1.4 * math.exp(-((rr / r - 0.85) / 0.22) ** 2)
+        c = Vector((cx + rr * math.cos(a), cy + rr * math.sin(a), rnd.uniform(0.05, 0.25) + wall * rnd.uniform(0.25, 1.0)))
+        tang = Vector((-math.sin(a), math.cos(a), 0.0)) * float(rnd.choice([-1.0, 1.0]))
+        d = (tang + Vector((rnd.normal(0, 0.45), rnd.normal(0, 0.45), rnd.normal(0, 0.25)))).normalized()
+        ln = rnd.uniform(1.6, 4.8)
+        kink = Vector((rnd.normal(0, 1), rnd.normal(0, 1), rnd.normal(0, 0.5))) * (0.12 * ln)
+        path = spline([c - d * (ln / 2), c + kink, c + d * (ln / 2)], 4)
+        r0 = rnd.uniform(0.05, 0.15)
+        wood.append(tube('branch', path, [r0 * (1 - 0.6 * j / (len(path) - 1)) for j in range(len(path))], 7))
+    for k in range(34):
+        a = rnd.uniform(0, 2 * math.pi)
+        rr = r * rnd.uniform(0.2, 1.0)
+        c = Vector((cx + rr * math.cos(a), cy + rr * math.sin(a), rnd.uniform(0.15, 0.9)))
+        d = Vector((rnd.normal(), rnd.normal(), rnd.normal() * 0.3)).normalized()
+        if k % 4 == 0:                       # a rib: a thin bow
+            side = d.cross(Vector((0, 0, 1))).normalized()
+            arc = [c + d * (0.9 * math.cos(t)) + side * (0.9 * math.sin(t)) for t in np.linspace(-1.3, 1.3, 9)]
+            bones.append(tube('rib', arc, [0.035] * 9, 6))
+        else:                                # a long bone, knuckled at both ends
+            ln = rnd.uniform(0.9, 2.3)
+            rb = rnd.uniform(0.06, 0.1)
+            a0, a1 = c - d * (ln / 2), c + d * (ln / 2)
+            bones.append(tube('bone', [a0, a0.lerp(a1, 0.5), a1], [rb, rb * 0.75, rb], 8))
+            for end in (a0, a1):
+                bones.append(blob('knuckle', tuple(end), rb * 1.7, seg=10))
+    char = bpy.data.materials.new('stage_char')
+    char.use_nodes = True
+    nt = char.node_tree
+    b = nt.nodes['Principled BSDF']
+    vo = nt.nodes.new('ShaderNodeTexVoronoi'); vo.feature = 'DISTANCE_TO_EDGE'; vo.inputs['Scale'].default_value = 9.0
+    ramp = nt.nodes.new('ShaderNodeValToRGB')
+    ramp.color_ramp.elements[0].position = 0.0
+    ramp.color_ramp.elements[0].color = (0.005, 0.004, 0.004, 1)
+    ramp.color_ramp.elements[1].position = 0.12
+    ramp.color_ramp.elements[1].color = (0.035, 0.03, 0.028, 1)
+    nt.links.new(vo.outputs['Distance'], ramp.inputs['Fac'])
+    nt.links.new(ramp.outputs['Color'], b.inputs['Base Color'])
+    bump = nt.nodes.new('ShaderNodeBump'); bump.inputs['Strength'].default_value = 0.6; bump.inputs['Distance'].default_value = 0.02
+    nt.links.new(vo.outputs['Distance'], bump.inputs['Height'])
+    nt.links.new(bump.outputs['Normal'], b.inputs['Normal'])
+    b.inputs['Roughness'].default_value = 0.85
+    bone = bpy.data.materials.new('stage_bone')
+    bone.use_nodes = True
+    nt = bone.node_tree
+    b = nt.nodes['Principled BSDF']
+    nz = nt.nodes.new('ShaderNodeTexNoise'); nz.inputs['Scale'].default_value = 3.0; nz.inputs['Detail'].default_value = 6.0
+    ramp = nt.nodes.new('ShaderNodeValToRGB')
+    ramp.color_ramp.elements[0].color = (0.2, 0.17, 0.12, 1)
+    ramp.color_ramp.elements[1].color = (0.62, 0.57, 0.47, 1)
+    nt.links.new(nz.outputs['Fac'], ramp.inputs['Fac'])
+    nt.links.new(ramp.outputs['Color'], b.inputs['Base Color'])
+    b.inputs['Roughness'].default_value = 0.6
+    assign(join('stage_nest_wood', wood), char)
+    assign(join('stage_nest_bones', bones), bone)
 
 
 def light(name, kind, loc, target, energy, color=(1, 1, 1), size=6.0):

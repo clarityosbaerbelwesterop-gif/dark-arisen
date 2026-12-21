@@ -31,9 +31,34 @@ PRESETS = {
         stage=dict(ground='rock', fog=0.02, hdri_strength=0.03, tint=(0.6, 0.62, 0.45), relief=0.06, columns=(9, 9.5, 0.7, 11.0)),
         lights=[('shaft', 'SPOT', (-5, 7, 22), (0.5, -0.5, 1.5), 90000, (1.0, 0.86, 0.55), 16),
                 ('shaft2', 'SPOT', (6, -9, 24), (4, -4, 0), 40000, (1.0, 0.86, 0.55), 9),
-                ('fill', 'AREA', (7, -4, 3), (0, 0, 2.5), 260, (0.55, 0.75, 0.7), 6.0)],
-        shots=[('', (6.8, -3.4, 1.5), (0.1, 0.1, 2.5), 32), ('_Mask', (2.6, -0.9, 4.0), (0.5, 0.0, 3.85), 50), ('_Back', (-6.0, 4.0, 2.6), (0, 0, 2.4), 35)],
+                ('fill', 'AREA', (7, -4, 3), (0, 0, 2.5), 260, (0.55, 0.75, 0.7), 6.0),
+                # the heart's light, from inside the hollow chest above and below the seed (a light inside it would be shut in)
+                ('heart_hi', 'POINT', (0.1, 0.0, 3.26), (0, 0, 0), 14, (0.32, 1.0, 0.26)),
+                ('heart_lo', 'POINT', (0.1, 0.0, 2.74), (0, 0, 0), 10, (0.32, 1.0, 0.26))],
+        shots=[('', (6.8, -3.4, 1.5), (0.1, 0.1, 2.5), 32), ('_Mask', (2.7, -1.0, 4.35), (0.55, 0.0, 4.22), 50), ('_Back', (-6.0, 4.0, 2.6), (0, 0, 2.4), 35)],
         exposure=0.4, file='Jungle_Warden'),
+    # the Caldera Rim (caldera_titan.md 3): cracked volcanic rock, the lava pit she rose from glowing behind her, ash in the air
+    'CalderaTitan': dict(
+        stage=dict(ground='ash', fog=0.0016, hdri_strength=0.04, tint=(0.62, 0.42, 0.34), relief=0.15, lava=(-17.0, 3.0, 11.0)),
+        lights=[('pit', 'AREA', (-10, 3, 1.0), (0, 0, 9), 22000, (1.0, 0.32, 0.06), 16.0),
+                ('key', 'AREA', (14, -16, 20), (0, 0, 9), 9000, (0.75, 0.8, 1.0), 10.0),
+                ('sky', 'SUN', (30, -20, 30), (0, 0, 6), 0.5, (0.62, 0.68, 0.85), 3.0),
+                ('fill', 'AREA', (18, -10, 6), (0, 0, 9), 2500, (1.0, 0.55, 0.3), 14.0)],
+        shots=[('', (28.0, -15.0, 2.6), (0.4, 0.0, 7.8), 30), ('_Mask', (6.6, -3.0, 12.6), (1.6, -0.14, 13.55), 85), ('_Magma', (17.0, 19.0, 4.0), (0.8, 1.6, 8.5), 32)],
+        exposure=0.0, file='Caldera_Titan'),
+    # the Peak Nest (sturmkralle_sky_terror.md 3): a broken rock platform on the summit falling away into cloud on every side, her
+    # nest of charred branches and bones behind her, a storm-dark sky (the storm at her wing tips and the lightning are the fight's)
+    'Sturmkralle': dict(
+        stage=dict(ground='basalt', fog=0.0022, hdri_strength=0.16, tint=(0.4, 0.46, 0.58), relief=0.2, peak=(8.0, -5.0, 22.0, 19.0, 40.0),
+                   nest=(-10.5, 4.0, 5.5)),
+        lights=[('key', 'AREA', (18, -20, 22), (0, 0, 6), 9000, (0.8, 0.86, 1.0), 10.0),
+                ('rim', 'AREA', (-22, 14, 16), (0, 0, 7), 22000, (0.6, 0.72, 1.0), 12.0),
+                ('rim2', 'AREA', (-18, -18, 12), (0, -3, 7), 12000, (0.7, 0.78, 1.0), 10.0),
+                ('sky', 'SUN', (30, -10, 40), (0, 0, 6), 0.6, (0.55, 0.62, 0.8), 3.0),
+                ('fill', 'AREA', (14, -4, 2), (0, 0, 4), 1500, (0.7, 0.75, 0.9), 8.0)],
+        shots=[('', (22.0, -16.0, 2.6), (-0.6, -0.5, 6.0), 30), ('_Head', (4.6, -3.4, 7.0), (1.4, -0.1, 7.45), 55),
+               ('_Talons', (4.2, -5.2, 0.7), (0.0, -1.0, 0.35), 45), ('_Wing', (12.0, 9.0, 5.0), (-0.8, 7.5, 7.5), 40)],
+        exposure=0.1, file='Sturmkralle'),
 }
 
 
