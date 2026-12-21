@@ -465,6 +465,42 @@ def hexcells(x, y, size):
     return np.clip(1 - d / (size * 0.866), 0, 1), h[..., 0], h[..., 1], px / size, py / size
 
 
+def shingles(x, y, width, length, seed=0.0, ragged=0.0, point=0.0):
+    """Overlapping pieces laid in staggered rows on a plane (x across, y along; every piece's free end toward -y): each an
+    oval 1.28 widths wide and 2.6 rows long lying over the roots of the two rows behind it, so that only its rounded free end
+    shows (feathers, fish scales, slates), each set a little high or low in its row. ragged wobbles the outline and splits it
+    here and there; point draws the free end out toward a tip (a lanceolate feather, a pointed slate). Returns how far inside its own outline a point lies (0 at the edge), two random values per piece, the
+    point's offset from the piece's middle (in half-widths and half-lengths: -1 at the free end), and how close the point
+    lies under the free end of the piece over it (1 right at the step)."""
+    n = len(x)
+    W = np.broadcast_to(np.asarray(width, float), (n,))
+    L = np.broadcast_to(np.asarray(length, float), (n,))
+    a, b = 0.64 * W, 1.3 * L
+    j0 = np.floor(y / L)
+    found = np.zeros(n, bool)
+    E, FA, FB, PX, PY = (np.zeros(n) for _ in range(5))
+    above = np.full(n, 9.0)
+    for dj in (2, 1, 0, -1):                 # the row upstream lies on top: the first outline that holds the point is the one seen
+        j = j0 + dj
+        off = 0.5 * np.mod(j, 2)
+        i = np.round(x / W - off)
+        hh = _hash(np.stack([i, j, np.full(n, float(seed))], -1))
+        k = 0.88 + 0.24 * hh[:, 1]                                 # no two quite alike, nor quite in line
+        px, py = (x - (i + off + (hh[:, 0] - 0.5) * 0.22) * W) / (a * k), (y - (j + (hh[:, 2] - 0.5) * 0.3) * L) / (b * k)
+        r = np.hypot(px * (1.0 + point * np.maximum(-py, 0.0)), py)
+        if ragged:
+            th = np.arctan2(px, -py)
+            r = r * (1.0 + ragged * (0.035 * np.sin(th * 7.0 + hh[:, 0] * 6.283) + 0.02 * np.sin(th * 13.0 + hh[:, 1] * 6.283)))
+            split = (hh[:, 1] > 0.8) * smoothstep(0.07, 0.0, np.abs(th - (hh[:, 0] - 0.5) * 1.6))
+            r = r + ragged * 0.15 * split * smoothstep(0.7, 0.95, r)
+        inside = (r < 1.0) & ~found
+        E, FA, FB, PX, PY = (np.where(inside, v, o) for v, o in ((1.0 - r, E), (hh[:, 0], FA), (hh[:, 1], FB), (px, PX), (py, PY)))
+        above = np.where(~found & ~inside, np.minimum(above, r), above)
+        found |= inside
+    PX = np.where(found, PX, 0.0)
+    return E, FA, FB, PX, PY, smoothstep(1.3, 1.0, above) * found
+
+
 def set_attr(ob, name, rgb):
     me = ob.data
     at = me.color_attributes.get(name) or me.color_attributes.new(name, 'FLOAT_COLOR', 'POINT')
@@ -696,14 +732,14 @@ def bake_maps(high, low, size, extrusion, ao_samples=24, tmp=None):
     return (base, normal, orm, emit) if emit else (base, normal, orm)
 
 
-def bake_part(low, material, paint, size=1024, levels=2, extrusion=0.012, tmp=None, emit_strength=1.0, two_sided=False, simple=False):
+def bake_part(low, material, paint, size=1024, levels=2, extrusion=0.012, tmp=None, emit_strength=1.0, two_sided=False, simple=False, margin_px=4):
     """A hard part (teeth, an eye, horns) with maps of its own: the part subdivided, sculpted and painted is its high-poly.
     paint(points, normals[, high]) returns (displacement or None, colour (n, 3), roughness (n,)[, emission (n, 3) or None
     [, metal (n,)]]); a paint that takes the high-poly too can read the attributes its parts carried (set_floats)."""
     activate(low)
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
-    bpy.ops.uv.smart_project(angle_limit=math.radians(66), island_margin=0.01)
+    bpy.ops.uv.smart_project(angle_limit=math.radians(66), margin_method='FRACTION', island_margin=margin_px / size)   # a few texels, not a hundredth
     bpy.ops.object.mode_set(mode='OBJECT')
     high = subdivide(duplicate(low, low.name + '_high'), levels, simple)
     q, nq = co(high), normals(high)
@@ -794,13 +830,13 @@ def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), r
     gm.use_nodes = True
     b = gm.node_tree.nodes['Principled BSDF']
     scan = {'mud': 'brown_mud_02', 'rock': 'rock_face_03', 'basalt': 'rock_face_03', 'ash': 'rock_face_03', 'obsidian': 'rock_face_03',
-            'forest': 'forrest_ground_01'}[ground]
+            'forest': 'forrest_ground_01', 'cobble': 'cobblestone_floor_08'}[ground]
     base = os.path.join(ASSETS, 'Art', 'Scanned', scan, scan + '_diff_2k.jpg')
     nor = os.path.join(ASSETS, 'Art', 'Scanned', scan, scan + '_nor_gl_2k.jpg')
     if os.path.exists(base):
         nt2 = gm.node_tree
         tc = nt2.nodes.new('ShaderNodeTexCoord')
-        mp = nt2.nodes.new('ShaderNodeMapping'); mp.inputs['Scale'].default_value = (0.25, 0.25, 0.25)
+        mp = nt2.nodes.new('ShaderNodeMapping'); mp.inputs['Scale'].default_value = (0.6,) * 3 if ground == 'cobble' else (0.25,) * 3
         tb = nt2.nodes.new('ShaderNodeTexImage'); tb.image = bpy.data.images.load(base)
         if peak:
             tb.projection = 'BOX'      # the cliffs would smear a flat projection
@@ -809,7 +845,7 @@ def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), r
         nt2.links.new(mp.outputs['Vector'], tb.inputs['Vector'])
         dark = nt2.nodes.new('ShaderNodeMix'); dark.data_type = 'RGBA'; dark.blend_type = 'MULTIPLY'; dark.inputs['Factor'].default_value = 1.0
         dark.inputs['B'].default_value = {'ash': (0.12, 0.11, 0.11, 1), 'basalt': (0.05, 0.05, 0.055, 1),
-                                          'obsidian': (0.03, 0.03, 0.035, 1)}.get(ground, (0.45, 0.45, 0.45, 1))
+                                          'obsidian': (0.03, 0.03, 0.035, 1), 'cobble': (0.38, 0.37, 0.35, 1)}.get(ground, (0.45, 0.45, 0.45, 1))
         nt2.links.new(tb.outputs['Color'], dark.inputs['A'])
         nt2.links.new(dark.outputs['Result'], b.inputs['Base Color'])
         if os.path.exists(nor):
