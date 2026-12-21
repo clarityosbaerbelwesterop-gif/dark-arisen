@@ -32,31 +32,34 @@ TORSO = [  # height, forward offset (the upper body rounds forward in grief), ha
     (10.25, 0.2, 1.5, 0.9, 0.84), (11.0, 0.3, 1.72, 0.95, 0.9), (11.7, 0.38, 1.92, 0.9, 0.9), (12.25, 0.42, 1.85, 0.76, 0.8),
     (12.7, 0.52, 0.88, 0.58, 0.6), (13.2, 0.72, 0.58, 0.5, 0.52)]
 secs = []
+SAG = lambda z: -0.28 * max(0.0, (z - 8.5) / 4.7) ** 1.4      # the basalt arm's weight drags her shoulders down to her right
 for z, x, w, fr, bk in TORSO:
-    lean = math.radians(4 + 10 * max(0.0, (z - 9.5) / 3.5))
-    secs.append(dict(c=(x, 0.0, z), w=w, hu=fr, hd=bk, right=(0, 1, 0), up=(math.cos(lean), 0, -math.sin(lean)), pu=2.2, pd=2.4))
+    lean = math.radians(6 + 14 * max(0.0, (z - 9.0) / 4.0))
+    secs.append(dict(c=(x * 1.6, SAG(z), z), w=w, hu=fr, hd=bk, right=(0, 1, 0), up=(math.cos(lean), 0, -math.sin(lean)), pu=2.2, pd=2.4))
 parts.append(F.body('torso', secs, 36))
 for s in (-1, 1):
-    parts.append(F.blob('breast', (0.92, s * 0.7, 10.95), (0.46, 0.5, 0.46), seg=24))
-    parts.append(F.blob('deltoid', (0.35, s * 1.98, 12.0), (0.74, 0.74, 0.78), seg=24))
-    parts.append(F.blob('blade', (-0.4, s * 0.95, 11.6), (0.38, 0.62, 0.7)))
+    dz = 0.25 if s < 0 else 0.0                    # her right shoulder carried lower
+    parts.append(F.blob('breast', (1.12, s * 0.7 + SAG(10.95), 10.95), (0.46, 0.5, 0.46), seg=24))
+    parts.append(F.blob('deltoid', (0.6, s * 1.98 + SAG(12.0), 12.0 - dz), (0.74, 0.74, 0.78), seg=24))
+    parts.append(F.blob('blade', (-0.2, s * 0.95 + SAG(11.6), 11.6 - dz * 0.6), (0.38, 0.62, 0.7)))
     parts.append(F.blob('glute', (-0.6, s * 0.78, 7.7), (0.66, 0.82, 0.8)))
-    parts.append(F.tube('collar', [(0.85, s * 0.22, 12.55), (0.72, s * 0.95, 12.48), (0.58, s * 1.65, 12.35)], [0.14, 0.13, 0.12], 10))
-parts.append(F.blob('belly', (0.66, 0.0, 9.0), (0.48, 0.9, 0.62)))
+    parts.append(F.tube('collar', [(1.2, s * 0.22 + SAG(12.5), 12.55), (1.05, s * 0.95 + SAG(12.5), 12.48 - dz * 0.4), (0.85, s * 1.65 + SAG(12.4), 12.35 - dz * 0.8)],
+                        [0.14, 0.13, 0.12], 10))
+parts.append(F.blob('belly', (0.8, SAG(9.0), 9.0), (0.48, 0.9, 0.62)))
 
 # the head, bowed and tipped toward her basalt side; the mask is made apart, below
-PITCH, ROLL = math.radians(32), math.radians(9)
+PITCH, ROLL = math.radians(40), math.radians(13)
 HF = Vector((math.cos(PITCH), 0, -math.sin(PITCH)))
 HU = (Vector((math.sin(PITCH), 0, math.cos(PITCH))) * math.cos(ROLL) - Vector((0, 1, 0)) * math.sin(ROLL)).normalized()
 HL = HU.cross(HF).normalized()
-HC = Vector((1.15, -0.12, 13.85))
+HC = Vector((1.75, -0.42, 13.55))
 parts.append(F.blob_in('skull', HC, (HF, HL, HU), (0.82, 0.82, 1.08), 32))
 parts.append(F.blob_in('jaw', HC + HF * 0.2 - HU * 0.5, (HF, HL, HU), (0.58, 0.56, 0.55)))
-parts.append(F.tube('neck', [(0.42, 0.0, 12.55), (0.78, -0.03, 13.15), HC - HU * 0.55 - HF * 0.2], [0.64, 0.54, 0.48], 18))
+parts.append(F.tube('neck', [(0.75, SAG(12.55), 12.55), (1.2, -0.25, 13.05), HC - HU * 0.55 - HF * 0.2], [0.64, 0.54, 0.48], 18))
 
 # legs: her weight on the right, the left knee loosened and forward
-LEGS = {-1: [Vector((0.0, -1.05, 7.3)), Vector((0.3, -1.15, 4.15)), Vector((0.08, -1.2, 0.8))],
-        1: [Vector((0.05, 1.05, 7.3)), Vector((0.95, 1.2, 4.35)), Vector((0.62, 1.3, 0.85))]}
+LEGS = {-1: [Vector((0.0, -1.1, 7.3)), Vector((0.2, -1.35, 4.15)), Vector((-0.25, -1.55, 0.8))],      # braced under the weight
+        1: [Vector((0.05, 1.1, 7.3)), Vector((1.25, 1.3, 4.45)), Vector((1.05, 1.5, 0.85))]}        # the left knee loosened, forward
 for s, (hip, knee, ank) in LEGS.items():
     path = [hip + Vector((0, 0, 0.3)), hip.lerp(knee, 0.5) + Vector((0.08, s * 0.08, 0)), knee, knee.lerp(ank, 0.3) + Vector((-0.12, 0, 0)), knee.lerp(ank, 0.75), ank]
     parts.append(F.tube('leg', F.spline(path, 5), list(np.interp(np.linspace(0, 1, 26), [0, 0.2, 0.42, 0.55, 0.8, 1], [1.25, 1.0, 0.7, 0.8, 0.52, 0.44])), 24))
@@ -71,27 +74,25 @@ for s, (hip, knee, ank) in LEGS.items():
 
 # the basalt arm (her right): a limb of cooled basalt, its surface the hexagonal ends of columns (painted below), broken
 # columns standing out of it at shoulder, elbow and fist (made apart)
-SH_R = Vector((0.35, -2.05, 12.1))
-ARM_R = [SH_R, Vector((0.42, -2.5, 10.8)), Vector((0.5, -2.85, 9.35)), Vector((0.72, -2.85, 8.1)), Vector((0.95, -2.8, 6.9)), Vector((1.15, -2.7, 6.15))]
-ARM_RAD = [0.78, 0.8, 0.6, 0.66, 0.5, 0.46]
+SH_R = Vector((0.6, -2.3, 11.8))
+ARM_R = [SH_R, Vector((0.75, -2.75, 10.45)), Vector((0.95, -3.0, 9.0)), Vector((1.35, -3.0, 7.75)), Vector((1.7, -2.9, 6.5)), Vector((1.95, -2.8, 5.6))]
+ARM_RAD = [0.62, 0.6, 0.46, 0.5, 0.4, 0.38]           # a core: the limb itself is the columns bundled round it (below)
 arm_path = F.spline(ARM_R, 6)
 arm_r = list(np.interp(np.linspace(0, 1, len(arm_path)), np.linspace(0, 1, len(ARM_R)), ARM_RAD))
 parts.append(F.tube('basalt_limb', arm_path, arm_r, 24))
-for c, r in (((0.97, -2.5, 10.9), (0.42, 0.42, 0.78)), ((-0.13, -2.5, 10.95), (0.42, 0.45, 0.85)), ((0.87, -3.17, 8.6), (0.4, 0.4, 0.75))):
-    parts.append(F.blob('basalt_muscle', c, r))        # biceps, triceps, the forearm's swell: an arm, not a pillar
 FIST = ARM_R[-1] + Vector((0.03, -0.02, -0.1))
-parts.append(F.blob_in('fist', FIST, (Vector((0.8, 0.05, -0.6)).normalized(), Vector((0, 1, 0)), Vector((0.6, 0.0, 0.8)).normalized()), (0.66, 0.58, 0.62)))
+parts.append(F.blob_in('fist', FIST, (Vector((0.8, 0.05, -0.6)).normalized(), Vector((0, 1, 0)), Vector((0.6, 0.0, 0.8)).normalized()), (0.56, 0.5, 0.54)))
 ARM_COORD = arm_path + [ARM_R[-1] + (ARM_R[-1] - ARM_R[-2]).normalized() * 0.9]
 
 # the magma arm (her left): a river of molten rock from the shoulder, ropes of it twisting down, drips from hand and elbow
-SH_L = Vector((0.35, 2.05, 12.1))
-MAG = [SH_L + Vector((0.0, 0.1, 0.1)), Vector((0.6, 2.7, 10.7)), Vector((0.85, 2.95, 9.5)), Vector((1.3, 2.95, 8.3)), Vector((1.75, 2.8, 7.3)), Vector((2.05, 2.7, 6.75))]
-MAG_R = [0.72, 0.62, 0.56, 0.5, 0.44, 0.46]
+SH_L = Vector((0.6, 1.75, 12.05))
+MAG = [SH_L + Vector((0.0, 0.1, 0.1)), Vector((0.68, 2.25, 10.85)), Vector((0.72, 2.3, 9.7)), Vector((1.2, 1.75, 9.75)), Vector((1.6, 1.05, 10.1)), Vector((1.75, 0.45, 10.4))]
+MAG_R = [0.7, 0.6, 0.54, 0.48, 0.42, 0.44]            # down to the elbow, then across: the molten hand pressed over her heart
 mag_path = F.spline(MAG, 6)
 mag_r = list(np.interp(np.linspace(0, 1, len(mag_path)), np.linspace(0, 1, len(MAG)), MAG_R))
 parts.append(F.tube('magma', mag_path, mag_r, 22))
 parts += F.bundle('flow', MAG, 6, 0.4, 0.28, 0.22, 0.15, 0.7, 91, 5)
-HAND_L = MAG[-1] + Vector((0.2, -0.05, -0.25))
+HAND_L = MAG[-1] + Vector((0.1, -0.12, -0.05))
 parts.append(F.blob('molten_hand', HAND_L, (0.55, 0.46, 0.5)))
 DRIPS = []
 for k in range(5):                               # the fingers have run: five drips hang from the hand
@@ -135,14 +136,14 @@ basalt = F.smoothstep(brad + 0.5, brad + 0.18, bd) * F.smoothstep(-0.7, 0.3, bar
 basalt = np.maximum(basalt, F.smoothstep(0.95, 0.7, np.linalg.norm(p - np.array(FIST), axis=1)))
 hx_e, hx_a, hx_b, _, _ = F.hexcells(bang * brad, barc + (F.fbm(p * 0.8, 2) - 0.5) * 0.08, 0.26)    # the ends of the columns
 feet = F.smoothstep(1.7, 0.25, p[:, 2])                                   # she has just risen from the molten rock
-HEART = np.array([0.9, 0.0, 10.4])                                        # "her heart is buried deep"
-heart = F.smoothstep(2.6, 0.5, np.linalg.norm(p - HEART, axis=1))
+HEART = np.array([1.5, 0.15, 10.4])                                       # "her heart is buried deep": under her hand
+heart = F.smoothstep(3.0, 0.4, np.linalg.norm(p - HEART, axis=1))
 
 # stone: plates of cooled rock, each struck at its own level; few great fissures down to the fire, finer cracks that stay
 # dark, crazing over all; scoria pits and grain
 warp = p + (F.fbm(p * 0.3, 3)[:, None] - 0.5) * 0.9
 f1, f2, cid1 = F.worley(warp / 1.35)
-crack1 = 1.0 - F.smoothstep(0.0, 0.08, f2 - f1)
+crack1 = 1.0 - F.smoothstep(0.0, 0.06 + 0.05 * heart, f2 - f1)   # the seams gape toward the fire
 opened = F.smoothstep(0.3, 0.55, F.fbm(p * 0.45 + 31.0, 3))                # most plate seams are closed; some stand open
 crack1o = crack1 * opened
 dome2, crack2, cid2 = F.cells(warp / 0.42, 0.065)
@@ -154,7 +155,7 @@ h_stone = (dome2 * 0.03 + (cid2 - 0.5) * 0.04 + (cid1 - 0.5) * 0.12 - f1 * 0.12 
 _, marc_l, mang = F.limb_coords(p, mag_path, np.array([0.0, 1.0, 0.0]))
 mflow = np.stack([mang * mrad / 0.34, marc_l / (0.34 * 2.6), np.zeros(len(p))], 1) + (F.fbm(p * 0.9 + 4.0, 3)[:, None] - 0.5) * 0.6
 mdome, mcrack, mid_ = F.cells(mflow, 0.2)
-crust = F.smoothstep(0.02, 0.14, mdome) * (1 - drip * 0.5)
+crust = F.smoothstep(0.02, 0.14, mdome) * (1 - drip * 0.5) * (1 - 0.35 * F.smoothstep(2.0, 6.0, marc))
 ropes = np.sin(marc * 9.0 + F.fbm(p * 2.0, 2) * 6.0) * 0.5 + 0.5
 h_mag = crust * 0.045 - (1 - crust) * 0.02 + ropes * 0.012 * (1 - crust)
 joint = F.smoothstep(0.12, 0.02, hx_e)
@@ -165,25 +166,26 @@ F.push(high, h)
 
 live = F.smoothstep(0.42, 0.62, F.fbm(p * 0.28 + 21.0, 3))                    # stretches of a fissure still open to the fire
 vein = F.smoothstep(0.022, 0.0, np.abs(F.fbm(p * 0.2 + 3.0, 4) - 0.5)) * F.smoothstep(0.45, 0.65, F.fbm(p * 0.4 + 8.0, 3))
-fire_s = crack1o ** 1.2 * np.clip(live * (0.15 + 0.75 * heart) + feet * 0.7 + heart * 0.35, 0, 1) + crack2 ** 2 * heart * 0.35 + vein * heart * 0.45
+fire_s = crack1o ** 1.2 * np.clip(live * (0.03 + 0.85 * heart) + feet * 0.7 + heart ** 1.5 * 0.5, 0, 1) + crack2 ** 2 * heart ** 2 * 0.4 + vein * heart * 0.5
 fire_s = np.clip(fire_s, 0, 1) * (1 - basalt * 0.9)
 rock = np.tile(np.array([0.05, 0.046, 0.043]), (len(p), 1)) * (0.6 + 0.8 * F.fbm(p * 1.3, 4))[:, None] * (0.78 + 0.44 * cid2)[:, None]
 rock = F.mix(rock, np.array([0.12, 0.055, 0.034]), F.smoothstep(0.58, 0.75, F.fbm(p * 0.6 + 12.0, 4)) * 0.55)    # iron rust in the rock
 rock = F.mix(rock, np.array([0.2, 0.19, 0.18]), F.smoothstep(0.35, 0.9, n[:, 2]) * F.smoothstep(0.4, 0.7, F.fbm(p * 2.2 + 6.0, 3)) * 0.6)  # ash settled
-rock *= (1 - 0.6 * np.clip(crack1o + crack1 * (1 - opened) * 0.3 + crack2 * 0.5 + crack3 * 0.25, 0, 1))[:, None]
+rock *= (1 - 0.6 * np.clip(crack1o * 0.8 + crack1 * (1 - opened) * 0.15 + crack2 * 0.3 + crack3 * 0.15, 0, 1))[:, None]
 bas = np.tile(np.array([0.034, 0.034, 0.038]), (len(p), 1)) * (0.7 + 0.6 * hx_b)[:, None] * (0.8 + 0.4 * F.fbm(p * 12.0, 2))[:, None]
 bas = F.mix(bas, np.array([0.1, 0.098, 0.095]), F.smoothstep(0.05, 0.2, hx_e) * F.smoothstep(0.32, 0.2, hx_e) * 0.55)   # worn arrises
 bas = F.mix(bas, np.array([0.008, 0.008, 0.009]), joint)
 bas = F.mix(bas, np.array([0.19, 0.18, 0.17]), F.smoothstep(0.4, 0.9, n[:, 2]) * F.smoothstep(0.45, 0.7, F.fbm(p * 3.0 + 5.0, 3)) * 0.55)
 rock = F.mix(rock, bas, basalt)
-glow_s = F.mix(np.tile(np.array([0.55, 0.1, 0.015]), (len(p), 1)), np.array([1.0, 0.5, 0.1]), np.clip(heart + feet, 0, 1))
+glow_s = F.mix(np.tile(np.array([0.45, 0.06, 0.01]), (len(p), 1)), np.array([1.0, 0.45, 0.08]), np.clip(heart * 1.4 + feet, 0, 1))
+glow_s = F.mix(glow_s, np.array([1.0, 0.82, 0.45]), F.smoothstep(0.7, 0.95, heart) * crack1o)          # white-hot at the heart
 col_s = F.mix(rock, glow_s, fire_s)
 molten = F.mix(np.tile(np.array([0.8, 0.16, 0.02]), (len(p), 1)), np.array([1.0, 0.52, 0.1]), heat)
 col_m = F.mix(molten, np.array([0.03, 0.025, 0.024]) * (0.7 + 0.6 * mid_)[:, None], crust)
 col_m = F.mix(col_m, np.array([0.38, 0.06, 0.015]), F.smoothstep(0.08, 0.16, mdome) * (1 - F.smoothstep(0.16, 0.3, mdome)) * 0.8)  # red-hot rims
 col = F.mix(col_s, col_m, magma)
-emit_s = np.outer(fire_s ** 1.3, np.array([1.0, 0.4, 0.06]))
-emit_m = np.outer((1 - crust) ** 2 * (0.3 + 0.25 * heat + 0.2 * drip) * 0.35, np.array([1.0, 0.42, 0.07]))
+emit_s = (fire_s ** 1.3)[:, None] * F.mix(np.tile(np.array([0.8, 0.18, 0.03]), (len(p), 1)), np.array([1.0, 0.55, 0.18]), np.clip(heart * 1.3 + feet * 0.6, 0, 1))
+emit_m = np.outer((1 - crust) ** 2 * (0.3 + 0.3 * heat + 0.2 * drip) * 0.4, np.array([1.0, 0.42, 0.07]))
 F.set_attr(high, 'Col', col)
 F.set_attr(high, 'Rough', np.repeat(np.clip((0.88 - 0.25 * fire_s - 0.08 * pits) * (1 - magma) + (0.35 + 0.45 * crust) * magma, 0.1, 1)[:, None], 3, 1))
 F.set_attr(high, 'Emit', emit_s * (1 - magma)[:, None] + emit_m * magma[:, None])
@@ -213,7 +215,7 @@ def prism(a, b, r, spin, rings):
 
 
 stubs = []
-DELT = Vector((0.35, -1.98, 12.0))
+DELT = Vector((0.6, -2.23, 11.75))
 for k in range(12):                               # an epaulette of broken pillars standing out all over the shoulder's cap
     d = Vector((rng.uniform(-0.5, 0.5), -0.75 - rng.uniform(0.0, 0.35), 0.3 + rng.uniform(0.0, 0.65))).normalized()
     base = DELT + d * 0.55
@@ -234,15 +236,23 @@ for k in range(4):                                # the fingers curled under: sh
     stubs.append(prism(c - fist_fwd * 0.2, c + fist_fwd * rng.uniform(0.28, 0.42), 0.15, 0.3 * k, 1))
 
 
-for a, b, rad in ((SH_R, ARM_R[2], 0.7), (ARM_R[2], ARM_R[5], 0.55)):   # columns broken out along the outside of the arm,
-    ax = (b - a).normalized()                                               # square to the skin, as basalt cools
-    side = (Vector((-0.3, -1.0, 0.0)) - ax * ax.dot(Vector((-0.3, -1.0, 0.0)))).normalized()
-    back = ax.cross(side)
-    for k in range(8):
-        ang = rng.uniform(-1.4, 1.4)
-        d = (side * math.cos(ang) + back * math.sin(ang) + ax * rng.uniform(-0.15, 0.15)).normalized()
-        base = a.lerp(b, rng.uniform(0.12, 0.88)) + d * (rad * 0.72)
-        stubs.append(prism(base, base + d * rng.uniform(0.22, 0.55), rng.uniform(0.12, 0.17), rng.uniform(0, 1), 1))
+for a, b, core, count in ((SH_R + (SH_R - ARM_R[2]).normalized() * 0.2, ARM_R[2], ARM_RAD[0], 9), (ARM_R[2], ARM_R[5], ARM_RAD[3], 8)):
+    ax = (b - a).normalized()                     # the limb itself: columns bundled lengthwise round the core, each its own
+    u = ax.cross(Vector((0, 0, 1)) if abs(ax.z) < 0.9 else Vector((1, 0, 0))).normalized()     # girth, cooled in drums,
+    v = ax.cross(u)                               # and broken off at its own length at the joints
+    span = (b - a).length
+    for k in range(count):
+        ang = 2 * math.pi * k / count + rng.uniform(-0.18, 0.18)
+        off = (u * math.cos(ang) + v * math.sin(ang)) * (core * rng.uniform(0.6, 0.78))
+        rad = rng.uniform(0.17, 0.24) * core / 0.55
+        t0, t1 = rng.uniform(-0.18, 0.06) * span, rng.uniform(0.82, 1.1) * span
+        cuts = sorted(rng.uniform(t0 + 0.6, t1 - 0.4, size=int(rng.integers(0, 3)))) if t1 - t0 > 1.4 else []
+        edges = [t0] + list(cuts) + [t1]
+        spin = rng.uniform(0, 1)
+        for e0, e1 in zip(edges[:-1], edges[1:]):
+            drift = Vector((rng.uniform(-0.03, 0.03), rng.uniform(-0.03, 0.03), rng.uniform(-0.03, 0.03)))
+            stubs.append(prism(a + ax * (e0 + 0.025) + off + drift, a + ax * (e1 - 0.025) + off + drift, rad, spin + rng.uniform(-0.06, 0.06),
+                               max(1, int((e1 - e0) / 0.7))))
 basalt_stubs = F.join('basalt_stubs', stubs)
 bev = basalt_stubs.modifiers.new('arris', 'BEVEL')
 bev.width = 0.022
@@ -274,8 +284,8 @@ extra.append(F.bake_part(basalt_stubs, 'M_Boss_Titan_Basalt', paint_basalt, 1024
 
 # ------------------------------------------------------------------ the funeral mask: smooth stone, two hollows, molten tears
 
-MO = HC + HF * 0.56
-MS = 1.12                                          # the mask's forms are drawn at 1, made at MS
+MO = HC + HF * 0.6
+MS = 1.32                                          # the mask's forms are drawn at 1, made at MS
 
 
 def face_width(v):
@@ -350,6 +360,8 @@ def build_mask(res, forms=True):
             else:
                 hi = mid
         reach[k] = lo
+    for a0 in (0.6, 2.2, 3.9, 5.1):                  # the rim chipped where it has been struck and dropped
+        reach *= 1.0 - 0.05 * np.exp(-((np.angle(np.exp(1j * (angles - a0)))) / 0.07) ** 2)
     fr = np.arange(1, nr + 1) / nr
     U = cu + np.outer(fr, reach * np.cos(angles))
     V = cv + np.outer(fr, reach * np.sin(angles))
@@ -387,6 +399,7 @@ def paint_mask(q, nq):
     front = F.smoothstep(-0.2, 0.3, nq @ np.array(HF))
     forms, hollow = mask_forms(u, v)
     grain = F.fbm(q * 40.0, 3)
+    _, craze, _ = F.cells(q / 0.06, 0.06)                                           # the glaze of age crazed fine all over
     band = F.smoothstep(0.45, 0.47, v) * F.smoothstep(0.58, 0.56, v)
     peaks = np.abs(((u / 0.07) % 1.0) - 0.5) * 2                                     # mountains: a row of carved triangles
     mount = F.smoothstep(0.08, 0.02, np.abs((v - 0.465) / 0.09 - (1 - peaks))) * band
@@ -394,32 +407,36 @@ def paint_mask(q, nq):
     grooves = np.clip(mount + lines * (np.abs(u) < 0.48), 0, 1)
     crack = F.smoothstep(0.004, 0.0012, np.abs(u - (0.1 - 0.62 * (0.72 - v) + 0.025 * np.sin(v * 31) + 0.02 * (F.fbm(q * 6.0, 2) - 0.5))))
     crack *= F.smoothstep(0.72, 0.6, v) * F.smoothstep(-0.6, -0.4, v)
-    fresh = F.smoothstep(0.024, 0.006, tear_d(u, v, -1))
+    td = tear_d(u, v, -1)
+    fresh = np.clip(F.smoothstep(0.014, 0.004, td) + F.smoothstep(0.022, 0.008, td) * F.smoothstep(0.55, 0.8, np.sin(v * 55.0) * 0.5 + 0.5) * 0.6, 0, 1)   # a thread, beaded
     old = F.smoothstep(0.024, 0.008, tear_d(u, v, 1))
-    h = (forms * MS - grooves * 0.006 - crack * 0.008 + (grain - 0.5) * 0.0015 + old * 0.004 + fresh * 0.006) * front
-    stone = np.tile(np.array([0.17, 0.16, 0.15]), (len(q), 1)) * (0.82 + 0.3 * F.fbm(q * 3.0, 4))[:, None] * (0.92 + 0.16 * grain)[:, None]
+    h = (forms * MS - grooves * 0.006 - crack * 0.008 - craze * 0.0012 + (grain - 0.5) * 0.0015 + old * 0.004 + fresh * 0.006) * front
+    stone = np.tile(np.array([0.15, 0.14, 0.128]), (len(q), 1)) * (0.75 + 0.45 * F.fbm(q * 3.0, 4))[:, None] * (0.9 + 0.2 * grain)[:, None]
     stone = F.mix(stone, np.array([0.23, 0.22, 0.2]), F.smoothstep(0.015, 0.05, forms) * 0.5)      # polished on the high points
+    stone = F.mix(stone, np.array([0.06, 0.05, 0.045]), craze * 0.35)
+    stone = F.mix(stone, np.array([0.035, 0.03, 0.028]), F.smoothstep(-0.25, -0.8, v) * 0.55)       # smoked from below by the fire
+    stone = F.mix(stone, np.array([0.22, 0.1, 0.04]), F.smoothstep(0.1, 0.03, tear_d(u, v, -1)) * 0.6)   # scorched round the live tear
     c = F.mix(stone, np.array([0.05, 0.047, 0.044]), np.clip(grooves * 0.3 + crack, 0, 1))          # the carving in relief only
     rim = F.smoothstep(1.9, 1.0, np.minimum(hollow_d(u, v, -1), hollow_d(u, v, 1))) * (1 - hollow)
     c = F.mix(c, np.array([0.03, 0.025, 0.022]), rim * 0.75)                          # soot round the hollows
     c = F.mix(c, np.array([0.0, 0.0, 0.0]), hollow)
     c = F.mix(c, np.array([0.015, 0.012, 0.012]), old)                                # the old tear, cooled to glass
-    cool = F.smoothstep(-0.2, -0.6, v)                                               # the fresh one cools as it runs down
+    cool = F.smoothstep(0.02, -0.38, v)                                              # the fresh one crusts over as it runs down
     tear_col = F.mix(np.tile(np.array([1.0, 0.62, 0.16]), (len(q), 1)), np.array([0.7, 0.12, 0.02]), cool)
     c = F.mix(c, tear_col, fresh)
     c = F.mix(c, np.array([0.12, 0.11, 0.1]), (1 - front) * 0.8)
-    emit = np.outer(fresh * (1 - 0.6 * cool), np.array([1.0, 0.5, 0.1]))
+    emit = np.outer(fresh * (1 - 0.85 * cool), np.array([1.0, 0.45, 0.08]))
     return h, c, 0.42 + 0.25 * grain - 0.3 * old + 0.3 * hollow, emit
 
 
 mask = build_mask((160, 32), forms=False)
 bead = F.blob_in('tear_bead', MO + (HF * 0.205 + HL * (-0.2) + HU * (-0.665)) * MS, (HF, HL, HU), (0.045, 0.04, 0.056), 14)
-extra.append(F.bake_part(F.join('mask', [mask, bead]), 'M_Boss_Titan_Mask', paint_mask, 1024 if QUICK else 2048, 2 if QUICK else 3, 0.2, OPT['tmp'], emit_strength=6.0))
+extra.append(F.bake_part(F.join('mask', [mask, bead]), 'M_Boss_Titan_Mask', paint_mask, 1024 if QUICK else 2048, 2 if QUICK else 3, 0.2, OPT['tmp'], emit_strength=3.5))
 
 # ------------------------------------------------------------------ hair of obsidian glass: stiff strands swept back from the crown
 
 strands = []
-for k in range(26 if QUICK else 40):
+for k in range(30 if QUICK else 56):
     a = rng.uniform(-1.75, 1.75)                               # round the back of the head (0 is straight behind)
     t = rng.uniform(0.3, 1.35)                                 # from the crown down to the nape
     d = (-HF * math.cos(a) * math.sin(t) + HL * math.sin(a) * math.sin(t) + HU * math.cos(t)).normalized()
@@ -429,9 +446,9 @@ for k in range(26 if QUICK else 40):
     p1 = root + d * 0.12 - HF * 0.55 - HU * 0.15                # laid back along the skull
     p2 = Vector((min(p1.x - 0.55, -0.62 + 0.3 * abs(side)), p1.y * 1.1 + side * 0.3, p1.z - ln * 0.33))
     p3 = Vector((min(p2.x - 0.15, -0.8 + 0.35 * abs(side)), p2.y * 1.05 + side * 0.18, p2.z - ln * 0.67 + rng.uniform(-0.2, 0.2)))
-    sp = F.spline([root - d * 0.25, root + d * 0.05, p1, p2, p3], 5)
-    w0 = rng.uniform(0.1, 0.17)
-    strands.append(F.tube('glass', sp, [w0 * (1 - j / (len(sp) - 1)) ** 0.7 + 0.004 for j in range(len(sp))], 4, flat=0.28))
+    sp = F.spline([root - d * 0.25, root + d * 0.05, p1, p2, p3], 9)
+    w0 = rng.uniform(0.09, 0.16)
+    strands.append(F.tube('glass', sp, [w0 * (1 - j / (len(sp) - 1)) ** 0.7 + 0.004 for j in range(len(sp))], 6, flat=0.36))
 for s in (-1, 1):                                              # and some fallen forward over her shoulders as she bows
     for k in range(4 if QUICK else 6):
         a = s * rng.uniform(1.45, 2.0)
@@ -443,21 +460,22 @@ for s in (-1, 1):                                              # and some fallen
         p1 = root + d * 0.2 - Z * 0.45
         p2 = Vector((rng.uniform(1.05, 1.3), y, 12.35 + rng.uniform(-0.1, 0.15)))
         p3 = Vector((p2.x + rng.uniform(0.0, 0.15), y * 1.03, p2.z - ln))
-        sp = F.spline([root - d * 0.25, root + d * 0.05, p1, p2, p3], 5)
-        w0 = rng.uniform(0.09, 0.14)
-        strands.append(F.tube('glass', sp, [w0 * (1 - j / (len(sp) - 1)) ** 0.7 + 0.004 for j in range(len(sp))], 4, flat=0.28))
+        sp = F.spline([root - d * 0.25, root + d * 0.05, p1, p2, p3], 9)
+        w0 = rng.uniform(0.08, 0.13)
+        strands.append(F.tube('glass', sp, [w0 * (1 - j / (len(sp) - 1)) ** 0.7 + 0.004 for j in range(len(sp))], 6, flat=0.36))
 
 
 def paint_glass(q, nq):
     """Obsidian: black glass with conchoidal ripples, a violet and bronze sheen where it is thin, near-mirror smooth."""
     ripple = F.fbm(q * np.array([9.0, 9.0, 3.0]), 3)
+    shell = np.abs(np.sin(F.fbm(q * 2.5 + 7.0, 3) * 40.0))                                   # conchoidal: shell-like ribs of fracture
     sheen = F.smoothstep(0.45, 0.8, F.fbm(q * 1.6 + 2.0, 3))
     c = F.mix(np.tile(np.array([0.008, 0.008, 0.01]), (len(q), 1)), np.array([0.03, 0.018, 0.04]), sheen * 0.7)
     c = F.mix(c, np.array([0.045, 0.03, 0.016]), F.smoothstep(0.6, 0.85, ripple) * 0.4)
-    return (ripple - 0.5) * 0.004, c, 0.04 + 0.08 * ripple
+    return (ripple - 0.5) * 0.003 + shell * 0.0025, c, 0.08 + 0.1 * ripple + 0.06 * shell
 
 
-extra.append(F.bake_part(F.join('hair', strands), 'M_Boss_Titan_Obsidian', paint_glass, 512 if QUICK else 2048, 1, 0.01, OPT['tmp']))
+extra.append(F.bake_part(F.join('hair', strands), 'M_Boss_Titan_Obsidian', paint_glass, 512 if QUICK else 2048, 1, 0.01, OPT['tmp'], simple=True))
 
 boss = F.join('SM_Boss_CalderaTitan', [low] + extra)
 size = F.export_gltf(OPT['out'], 'SM_Boss_CalderaTitan', [boss])

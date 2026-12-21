@@ -44,7 +44,7 @@ PRESETS = {
                 ('key', 'AREA', (14, -16, 20), (0, 0, 9), 9000, (0.75, 0.8, 1.0), 10.0),
                 ('sky', 'SUN', (30, -20, 30), (0, 0, 6), 0.5, (0.62, 0.68, 0.85), 3.0),
                 ('fill', 'AREA', (18, -10, 6), (0, 0, 9), 2500, (1.0, 0.55, 0.3), 14.0)],
-        shots=[('', (28.0, -15.0, 2.6), (0.4, 0.0, 7.8), 30), ('_Mask', (6.6, -3.0, 12.6), (1.6, -0.14, 13.55), 85), ('_Magma', (17.0, 19.0, 4.0), (0.8, 1.6, 8.5), 32)],
+        shots=[('', (17.5, -9.0, 2.0), (0.8, -0.2, 8.0), 26), ('_Mask', (7.4, -3.0, 10.96), (2.21, -0.42, 13.16), 70), ('_Magma', (17.0, 19.0, 4.0), (1.3, 1.3, 9.6), 32)],
         exposure=0.0, file='Caldera_Titan'),
     # the Peak Nest (sturmkralle_sky_terror.md 3): a broken rock platform on the summit falling away into cloud on every side, her
     # nest of charred branches and bones behind her, a storm-dark sky (the storm at her wing tips and the lightning are the fight's)

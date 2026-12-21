@@ -230,6 +230,9 @@ def openings(W, D, H):
     return out
 
 
+FOOT = 1.2                                       # how far the house is footed below its street: Rexa climbs its hill
+
+
 def build(v):
     W, D, H = size(v)
     rng = np.random.default_rng(1000 + v)
@@ -244,16 +247,16 @@ def build(v):
         return ridge_under - slope * abs(y)
 
     # -------------------------------------------------- the walls: a gabled block, pilasters, plinth, cornice, surrounds
-    yz = [(-D / 2, 0.0), (D / 2, 0.0), (D / 2, H + 0.3), (0.0, ridge_under), (-D / 2, H + 0.3)]
+    yz = [(-D / 2, -FOOT), (D / 2, -FOOT), (D / 2, H + 0.3), (0.0, ridge_under), (-D / 2, H + 0.3)]   # footed below the street for a slope
     walls = F.new_obj('walls', [(x, y, z) for x in (-W / 2, W / 2) for y, z in yz],
                       [(0, 1, 2, 3, 4), (9, 8, 7, 6, 5)] + [(i, (i + 1) % 5, 5 + (i + 1) % 5, 5 + i) for i in range(5)])
     adds = []
     for sx in (-1, 1):
         for sy in (-1, 1):
             x0, y0 = sx * (W / 2 + 0.04), sy * (D / 2 + 0.04)
-            adds.append(abox('pilaster', (min(x0, sx * (W / 2 - 0.45)), min(y0, sy * (D / 2 - 0.45)), 0.0),
+            adds.append(abox('pilaster', (min(x0, sx * (W / 2 - 0.45)), min(y0, sy * (D / 2 - 0.45)), -FOOT),
                              (max(x0, sx * (W / 2 - 0.45)), max(y0, sy * (D / 2 - 0.45)), H - 0.3)))
-    ring = [(-0.06, 0.0), (0.025, 0.0), (0.025, 0.78), (0.0, 0.82), (-0.06, 0.82)]                       # the zocalo
+    ring = [(-0.06, -FOOT), (0.025, -FOOT), (0.025, 0.78), (0.0, 0.82), (-0.06, 0.82)]                   # the zocalo
     cornice = [(-0.06, H - 0.42), (0.05, H - 0.42), (0.05, H - 0.3), (0.09, H - 0.26), (0.09, H - 0.18), (0.16, H - 0.12),
                (0.2, H - 0.02), (0.2, H + 0.06), (-0.06, H + 0.06)]
     for prof, nm in ((ring, 'zocalo'), (cornice, 'cornice')):
@@ -640,7 +643,8 @@ def present(v, dims):
              ('_Door', (2.2, -D / 2 - 4.2, 1.6), (-0.4, -D / 2, 1.6), 32),
              ('_Eave', (-W / 2 - 1.5, -D / 2 - 4.5, 1.7), (-W / 2 + 1.5, -D / 2, H - 0.2), 28)]
     os.makedirs(SHOTS, exist_ok=True)
-    for suffix, eye, target, lens in shots[:1 if QUICK and '--all-shots' not in A else None]:
+    detail = '--all-shots' in A or (not QUICK and v == 1)                 # the balcony house carries the close-ups
+    for suffix, eye, target, lens in shots[:None if detail else 1]:
         F.shoot(os.path.join(SHOTS, f'Rexa_TC1_V{v}{suffix}.png'), eye, target, lens, (960, 540) if QUICK else (1920, 1080), 24 if QUICK else 96)
 
 
