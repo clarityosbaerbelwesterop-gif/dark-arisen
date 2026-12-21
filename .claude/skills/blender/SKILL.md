@@ -133,4 +133,3 @@ Run a boss: `<python with bpy> .claude/skills/blender/scripts/forge/<boss>.py --
 - The verdict vocabulary of section 4 applies. What a still cannot show (rig, motion, fight effects) is NOT ASSESSED.
 - The forge output is not byte-identical across Blender versions, so the glTF is committed and `materialize --check`
   does not cover it. Rebuild a boss only on purpose, and say which Blender built it in the commit.
-
