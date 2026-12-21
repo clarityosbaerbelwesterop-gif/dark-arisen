@@ -59,6 +59,18 @@ PRESETS = {
         shots=[('', (22.0, -16.0, 2.6), (-0.6, -0.5, 6.0), 30), ('_Head', (4.6, -3.4, 7.0), (1.4, -0.1, 7.45), 55),
                ('_Talons', (4.2, -5.2, 0.7), (0.0, -1.0, 0.35), 45), ('_Wing', (12.0, 9.0, 5.0), (-0.8, 7.5, 7.5), 40)],
         exposure=0.1, file='Sturmkralle'),
+    # the Deep Trench at night (havfrue_modor.md 3.2-3.3): the air dead still, the sea dark blue to almost black and lit from
+    # below by her own light; she has risen some hundred metres off La Liberacion (the ship and its crew are the arena's)
+    'HavfrueModor': dict(
+        stage=dict(sea=dict(size=1600.0, swell=0.35, water=(0.05, 0.3, 0.34), density=0.014, depth=320.0), fog=0.004,
+                   hdri_strength=0.02, tint=(0.35, 0.45, 0.6)),
+        lights=[('moon', 'SUN', (-40, 60, 120), (0, 0, 0), 0.35, (0.62, 0.7, 0.9), 2.0),
+                ('glow_under', 'AREA', (-14, 0, -6), (-14, 0, 10), 60000, (0.25, 1.0, 0.85), 30.0),
+                ('rim', 'AREA', (-60, -40, 50), (0, 0, 22), 120000, (0.55, 0.7, 1.0), 25.0),
+                ('fill', 'AREA', (70, -30, 15), (2, 0, 24), 25000, (0.4, 0.6, 0.8), 20.0)],
+        shots=[('', (95.0, -42.0, 7.0), (-6.0, 0.0, 16.0), 32), ('_Face', (38.0, -18.0, 22.0), (4.0, 0.0, 25.0), 60),
+               ('_Scars', (12.0, 48.0, 9.0), (-12.0, 4.0, 14.0), 45)],
+        exposure=0.6, file='Havfrue_Modor'),
 }
 
 

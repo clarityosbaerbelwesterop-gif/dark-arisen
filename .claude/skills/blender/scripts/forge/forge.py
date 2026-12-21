@@ -129,8 +129,9 @@ def body(name, sections, n=28):
     return loft(name, rings)
 
 
-def tube(name, path, radii, n=14, flat=1.0):
-    """A limb along a path with a radius at each point (flat < 1 squashes it across its second axis)."""
+def tube(name, path, radii, n=14, flat=1.0, profile=None):
+    """A limb along a path with a radius at each point (flat < 1 squashes it across its second axis); profile(f, cu, cv), with f
+    the fraction along the path, reshapes each ring's unit section (cu along the first axis, which starts at world up)."""
     path = [Vector(p) for p in path]
     rings = []
     prev_u = None
@@ -141,7 +142,13 @@ def tube(name, path, radii, n=14, flat=1.0):
         v = t.cross(u)
         prev_u = u
         r = radii[k]
-        rings.append([p + u * (r * math.cos(2 * math.pi * i / n)) + v * (r * flat * math.sin(2 * math.pi * i / n)) for i in range(n)])
+        ring = []
+        for i in range(n):
+            cu, cv = math.cos(2 * math.pi * i / n), flat * math.sin(2 * math.pi * i / n)
+            if profile is not None:
+                cu, cv = profile(k / max(len(path) - 1, 1), cu, cv)
+            ring.append(p + u * (r * cu) + v * (r * cv))
+        rings.append(ring)
     return loft(name, rings)
 
 
@@ -732,10 +739,12 @@ def export_gltf(out_dir, name, objs):
 
 # ------------------------------------------------------------------ presentation
 
-def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), relief=0.5, columns=None, lava=None, peak=None, nest=None):
+def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), relief=0.5, columns=None, lava=None, peak=None, nest=None,
+          sea=None):
     """An arena to judge the creature in: wet ground, mist, a dim sky. lava=(x, y, radius) sinks a pit of molten rock into it;
     peak=(x, y, rx, ry, drop) makes the ground a summit platform falling away on every side into a sea of cloud;
-    nest=(x, y, radius) heaps a nest of charred branches and old bones on it."""
+    nest=(x, y, radius) heaps a nest of charred branches and old bones on it; sea=dict(...) (the arguments of ocean) puts the
+    creature in the open sea instead of on ground, with z = 0 the surface."""
     sc = bpy.context.scene
     w = bpy.data.worlds.new('stage')
     sc.world = w
@@ -751,6 +760,11 @@ def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), r
         nt.links.new(env.outputs['Color'], mixn.inputs['A'])
         nt.links.new(mixn.outputs['Result'], bg.inputs['Color'])
     bg.inputs['Strength'].default_value = hdri_strength
+    if sea is not None:
+        ocean(**sea)
+        if fog > 0:
+            fog_box(fog, tint, (0, 0, 30), (900, 900, 30))
+        return
     # the ground
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=220, y_subdivisions=220, size=120)
     g = bpy.context.object
@@ -848,21 +862,72 @@ def stage(ground='mud', fog=0.035, hdri_strength=0.12, tint=(0.55, 0.62, 0.6), r
             pl.rotation_euler = (0, 0, a)
             pl.data.materials.append(cm)
     if fog > 0:
-        bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 14 if not peak else -6))
-        f = bpy.context.object
-        f.name = 'stage_fog'
-        f.scale = (120, 120, 30) if not peak else (700, 700, 70)    # over a summit, the haze has to reach the cloud sea
-        fm = bpy.data.materials.new('stage_fog')
-        fm.use_nodes = True
-        nt3 = fm.node_tree
-        nt3.nodes.clear()
-        vs = nt3.nodes.new('ShaderNodeVolumeScatter')
-        vs.inputs['Density'].default_value = fog
-        vs.inputs['Anisotropy'].default_value = 0.35
-        vs.inputs['Color'].default_value = (*tint, 1)
-        o = nt3.nodes.new('ShaderNodeOutputMaterial')
-        nt3.links.new(vs.outputs[0], o.inputs['Volume'])
-        f.data.materials.append(fm)
+        fog_box(fog, tint, (0, 0, 14) if not peak else (0, 0, -6), (120, 120, 30) if not peak else (700, 700, 70))  # over a summit the
+                                                                                                               # haze reaches the cloud sea
+
+
+def fog_box(density, tint, loc, scale):
+    """Haze in the air: a box of scattering volume."""
+    bpy.ops.mesh.primitive_cube_add(size=1, location=loc)
+    f = bpy.context.object
+    f.name = 'stage_fog'
+    f.scale = scale
+    fm = bpy.data.materials.new('stage_fog')
+    fm.use_nodes = True
+    nt = fm.node_tree
+    nt.nodes.clear()
+    vs = nt.nodes.new('ShaderNodeVolumeScatter')
+    vs.inputs['Density'].default_value = density
+    vs.inputs['Anisotropy'].default_value = 0.35
+    vs.inputs['Color'].default_value = (*tint, 1)
+    o = nt.nodes.new('ShaderNodeOutputMaterial')
+    nt.links.new(vs.outputs[0], o.inputs['Volume'])
+    f.data.materials.append(fm)
+
+
+def ocean(size=1600.0, swell=0.7, water=(0.08, 0.32, 0.38), density=0.012, depth=320.0):
+    """The open sea at night: a long swell with chop on it, and under the surface a deep that drinks the light with depth and
+    gives back a little of it, tinted water (so whatever glows below shows through, dimmer and bluer the deeper it is)."""
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=400, y_subdivisions=400, size=size)
+    sea = bpy.context.object
+    sea.name = 'stage_sea'
+    p = co(sea)
+    p[:, 2] = swell * (np.sin(p[:, 0] * 0.045 + p[:, 1] * 0.02) * 0.6 + (fbm(p * 0.03, 4) - 0.5) * 1.6 + (fbm(p * 0.15 + 3.0, 3) - 0.5) * 0.5)
+    set_co(sea, p)
+    for f in sea.data.polygons:
+        f.use_smooth = True
+    m = bpy.data.materials.new('stage_sea')
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes['Principled BSDF']
+    b.inputs['Base Color'].default_value = (0.02, 0.05, 0.06, 1)
+    b.inputs['Roughness'].default_value = 0.06
+    b.inputs['IOR'].default_value = 1.333
+    b.inputs['Transmission Weight'].default_value = 1.0
+    tc = nt.nodes.new('ShaderNodeTexCoord')
+    nz = nt.nodes.new('ShaderNodeTexNoise'); nz.inputs['Scale'].default_value = 0.6; nz.inputs['Detail'].default_value = 6.0
+    nt.links.new(tc.outputs['Object'], nz.inputs['Vector'])
+    bump = nt.nodes.new('ShaderNodeBump'); bump.inputs['Strength'].default_value = 0.3; bump.inputs['Distance'].default_value = 0.3
+    nt.links.new(nz.outputs['Fac'], bump.inputs['Height'])
+    nt.links.new(bump.outputs['Normal'], b.inputs['Normal'])
+    sea.data.materials.append(m)
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, -depth / 2 - 1.5))
+    deep = bpy.context.object
+    deep.name = 'stage_deep'
+    deep.scale = (size, size, depth)
+    wm = bpy.data.materials.new('stage_deep')
+    wm.use_nodes = True
+    nt = wm.node_tree
+    nt.nodes.clear()
+    ab = nt.nodes.new('ShaderNodeVolumeAbsorption'); ab.inputs['Color'].default_value = (*water, 1); ab.inputs['Density'].default_value = density
+    sc = nt.nodes.new('ShaderNodeVolumeScatter'); sc.inputs['Color'].default_value = (*water, 1); sc.inputs['Density'].default_value = density * 0.3
+    add = nt.nodes.new('ShaderNodeAddShader')
+    o = nt.nodes.new('ShaderNodeOutputMaterial')
+    nt.links.new(ab.outputs[0], add.inputs[0])
+    nt.links.new(sc.outputs[0], add.inputs[1])
+    nt.links.new(add.outputs[0], o.inputs['Volume'])
+    deep.data.materials.append(wm)
+    return sea
 
 
 def lava_pit(lava):

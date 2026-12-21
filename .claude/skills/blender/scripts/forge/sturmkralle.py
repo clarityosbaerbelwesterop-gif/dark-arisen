@@ -82,10 +82,10 @@ for s in (-1, 1):                           # set deep under the brow shield, as
 # the legs: thighs in feathered trousers, the bare scaled shank, three toes forward and one back, a pad under every joint
 LEGS, TOES, FOOT_LIMBS = {}, [], []
 for s in (-1, 1):
-    hip, ank, foot = Vector((-0.35, s * 0.82, 3.4)), Vector((-0.45, s * 1.0, 1.3)), Vector((-0.1, s * 1.05, 0.4))
+    hip, ank, foot = Vector((-0.35, s * 0.82, 3.9)), Vector((-0.45, s * 1.0, 1.3)), Vector((-0.1, s * 1.05, 0.4))   # hips deep in the belly
     LEGS[s] = (hip, ank, foot)
     thigh = F.spline([hip, hip.lerp(ank, 0.5) + Vector((0.12, s * 0.06, 0)), ank - Z * 0.12], 5)
-    part('thigh', F.tube('thigh', thigh, list(np.interp(np.linspace(0, 1, len(thigh)), [0, 0.5, 0.85, 1], [0.8, 0.68, 0.55, 0.32])), 22))
+    part('thigh', F.tube('thigh', thigh, list(np.interp(np.linspace(0, 1, len(thigh)), [0, 0.5, 0.85, 1], [0.7, 0.6, 0.48, 0.3])), 22))
     part('foot', F.tube('tarsus', [ank + (ank - foot).normalized() * 0.25, ank, ank.lerp(foot, 0.5), foot], [0.24, 0.22, 0.19, 0.18], 16))
     part('foot', F.blob('palm', tuple(foot - Z * 0.08), (0.26, 0.26, 0.17), seg=16))
     FOOT_LIMBS.append(([ank, foot], (1.0, 0.0, 0.0)))
@@ -161,6 +161,7 @@ def plumage(q, x, y, size, seed, stretch=1.0, honed=1.0):
     end standing proud with a step onto the next and a rim honed as far as `honed`; silver in streaks along the shafts (bands
     that run with the flow) and on the tips of a scattered few."""
     e, fa, fb, px, py = F.hexcells(x, y * stretch, size)
+    e = e + (F.fbm(q * (3.0 / np.mean(size)) + seed, 2) - 0.5) * 0.16 * (1.0 - honed)     # soft, ragged ends where not whetted
     ramp = np.clip((1.0 - py) * 0.5, 0.0, 1.0)
     rim = F.smoothstep(0.0, 0.16, e)
     shaft = F.smoothstep(0.1, 0.0, np.abs(px)) * F.smoothstep(0.15, 0.55, ramp)
@@ -168,12 +169,12 @@ def plumage(q, x, y, size, seed, stretch=1.0, honed=1.0):
     band = F.smoothstep(0.58, 0.7, F.fbm(np.stack([x * 1.4 + seed * 7.1, y * 0.28, np.full(len(x), seed)], 1), 3))
     small = F.smoothstep(0.07, 0.12, size)              # the fine feathers of the head stay plain: no flecks, little cell-to-cell play
     silver = np.clip(shaft * (0.25 + 0.75 * band) * F.smoothstep(0.35, 0.75, fa) * (0.3 + 0.7 * small)
-                     + F.smoothstep(0.9, 0.97, fa) * F.smoothstep(0.55, 0.95, ramp) * 0.7 * small, 0, 1)
+                     + F.smoothstep(0.9, 0.97, fa) * F.smoothstep(0.55, 0.95, ramp) * 0.7 * small, 0, 1) * F.smoothstep(0.25, 0.55, honed)
     hone = F.smoothstep(0.13, 0.0, e) * F.smoothstep(0.45, 0.95, ramp) * honed
     big = F.fbm(q * 0.6 + seed, 3)
-    h = ((ramp * rim - 0.4) * 0.018 + shaft * 0.0015 + (barbs - 0.5) * 0.0006) * np.clip(size / 0.12, 0.35, 1.0)
+    h = ((ramp * rim - 0.4) * 0.018 * (0.4 + 0.6 * honed) + shaft * 0.0015 + (barbs - 0.5) * 0.0016) * np.clip(size / 0.12, 0.35, 1.0)
     amp = 0.2 + 0.3 * small
-    col = DARK[None, :] * ((1.0 - 0.5 * amp + amp * fb) * (0.5 + 0.5 * ramp) * (0.8 + 0.4 * big))[:, None]
+    col = DARK[None, :] * ((1.0 - 0.5 * amp + amp * fb) * (0.5 + 0.5 * ramp) * (0.8 + 0.4 * big) * (0.85 + 0.3 * barbs))[:, None]
     col = F.mix(col, SHEEN, F.smoothstep(0.35, 0.95, ramp) * rim * (0.3 + 0.3 * honed))
     col = F.mix(col, HONE, hone * 0.55)
     col = F.mix(col, SILVER, silver)
@@ -190,7 +191,7 @@ def scutes(q, x, y, size):
 
 def paint_body(q):
     d, arc, ang = F.limb_coords(q, SPINE_PATH, np.array([1.0, 0.0, 0.0]))
-    return plumage(q, ang * np.clip(d, 0.35, 1.5), arc, np.interp(arc / SPINE_LEN, [0.0, 0.6, 0.82, 1.0], [0.17, 0.16, 0.11, 0.08]), 1.0, 0.62, 0.35)
+    return plumage(q, ang * np.clip(d, 0.35, 1.5), arc, np.interp(arc / SPINE_LEN, [0.0, 0.6, 0.82, 1.0], [0.17, 0.16, 0.11, 0.08]), 1.0, 0.5, 0.2)
 
 
 BEAK_ROOT = HC + HF * 0.42 + HU * 0.04
@@ -201,22 +202,13 @@ def paint_head(q):
     along, lat, up = rel @ np.array(HF), rel @ np.array(HL), rel @ np.array(HU)
     r = np.hypot(lat, up)
     h, col, rough = plumage(q, np.arctan2(lat, up) * np.clip(r, 0.2, 0.5), along, 0.05, 2.0, 0.55, 0.15)
-    horn = np.zeros(len(q))
-    for b in BROWS:
-        rb = q - np.array(b)
-        e2 = (rb @ np.array(HF) / 0.36) ** 2 + (rb @ np.array(HL) / 0.15) ** 2 + (rb @ np.array(HU) / 0.1) ** 2
-        horn = np.maximum(horn, F.smoothstep(2.4, 1.5, e2))
     lines = F.fbm(np.stack([along * 25.0, up * 4.0, lat * 4.0], 1), 3)
-    h = h * (1 - horn) + horn * (0.004 + (lines - 0.5) * 0.002)
-    col = F.mix(col, np.array([0.04, 0.041, 0.047])[None, :] * (0.8 + 0.4 * lines)[:, None], horn)
-    rough = rough * (1 - horn) + 0.3 * horn
-    for c, ax in EYES:                                     # a socket for each eye, and the lid round it
+    for c, ax in EYES:                                     # the bare lid ring lying over the eyeball's rim
         de = np.linalg.norm(q - np.array(c), axis=1)
-        socket = F.smoothstep(0.25, 0.15, de)
-        lid = F.smoothstep(0.125, 0.16, de) * F.smoothstep(0.24, 0.17, de)
-        h = h - socket * 0.055 + lid * 0.012
-        col = F.mix(col, np.array([0.025, 0.024, 0.028]), np.clip(socket + lid, 0, 1) * 0.9)
-        rough = rough * (1 - lid) + 0.45 * lid
+        lid = F.smoothstep(0.11, 0.135, de) * F.smoothstep(0.2, 0.15, de)
+        h = h * (1 - lid) + lid * 0.006 - F.smoothstep(0.17, 0.1, de) * 0.015
+        col = F.mix(col, np.array([0.02, 0.019, 0.022]), lid * 0.95)
+        rough = rough * (1 - lid) + 0.5 * lid
     cere = F.smoothstep(0.42, 0.3, np.linalg.norm(q - np.array(BEAK_ROOT), axis=1))   # the bare skin at the root of the beak
     col = F.mix(col, np.array([0.03, 0.03, 0.033]), cere)
     return h + cere * (lines - 0.5) * 0.004, col, rough * (1 - cere) + 0.55 * cere
@@ -234,7 +226,7 @@ def paint_thigh(s):
 
     def paint(q):
         d, arc, ang = F.limb_coords(q, [hip, ank], np.array([1.0, 0.0, 0.0]))
-        return plumage(q, ang * np.clip(d, 0.3, 0.7), -arc, 0.12, 5.0 + s, 0.55, 0.3)
+        return plumage(q, ang * np.clip(d, 0.3, 0.7), -arc, 0.12, 5.0 + s, 0.5, 0.2)
     return paint
 
 
@@ -367,13 +359,13 @@ for row, (count, ln, back) in enumerate(((30, 0.8, 0.0), (26, 0.62, 0.2), (22, 0
         COVERTS.append(feather(SPINE[5] + radial * rad + t_neck * back, (radial * 0.75 - t_neck * 0.66).normalized(), radial, ln * rng.uniform(0.85, 1.1),
                                0.24, 0.12, 0.5, RUFF))
 NECK = (-HF * 0.58 - HU * 0.82).normalized()
-for row in range(3):                        # the lanceolate feathers of the nape, lying flat down the back of the head
-    for k in range(9):
-        a, y = -(0.12 + 0.17 * row), (-0.3 + 0.075 * k) * (1.0 - 0.15 * row)
+for row in range(4):                        # the lanceolate feathers of the nape, lying flat down the back of the head
+    for k in range(11):
+        a, y = -(0.05 + 0.15 * row), (-0.32 + 0.064 * k) * (1.0 - 0.12 * row)
         up = SKULL[2] * math.sqrt(max(0.05, 1 - (a / SKULL[0]) ** 2 - (y / SKULL[1]) ** 2)) - 0.02
         n = (HF * (a / SKULL[0] ** 2) + HL * (y / SKULL[1] ** 2) + HU * (up / SKULL[2] ** 2)).normalized()
-        COVERTS.append(feather(HC + HF * a + HU * up + HL * y, NECK - n * n.dot(NECK), n, rng.uniform(0.4, 0.6) * (1 + 0.2 * row), 0.18,
-                               0.2, 0.5, HACKLE))
+        COVERTS.append(feather(HC + HF * a + HU * up + HL * y, NECK - n * n.dot(NECK), n, rng.uniform(0.26, 0.36) * (1 + 0.25 * row), 0.15,
+                               0.45, 0.5, HACKLE))
 for s in (-1, 1):
     hip, ank, foot = LEGS[s]
     for k in range(13):                     # the ragged hem of the trousers over the shank
@@ -381,9 +373,9 @@ for s in (-1, 1):
         radial = Vector((math.cos(a), math.sin(a), 0.0))
         COVERTS.append(feather(ank + radial * 0.38 + Z * 0.3, (-Z + radial * rng.uniform(0.1, 0.35)).normalized(), radial, rng.uniform(0.45, 0.8),
                                rng.uniform(0.18, 0.26), 0.08, 0.5, COVERT))
-    for tier, f in enumerate((0.15, 0.35, 0.55, 0.75)):      # the trousers: a pelt of feathers in tiers down the thigh, each over the next
+    for tier, f in enumerate((0.2, 0.35, 0.5, 0.65, 0.8)):      # the trousers: a pelt of feathers in tiers down the thigh, each over the next
         c = hip.lerp(ank, f)
-        rad = float(np.interp(f, [0, 0.5, 0.85, 1], [0.8, 0.68, 0.55, 0.32]))
+        rad = float(np.interp(f, [0, 0.5, 0.85, 1], [0.7, 0.6, 0.48, 0.3]))
         for k in range(14):
             a = 2 * math.pi * (k + 0.5 * tier) / 14 + rng.uniform(-0.1, 0.1)
             radial = Vector((math.cos(a), math.sin(a), 0.0))
@@ -396,6 +388,13 @@ for s in (-1, 1):
             root = body_surface(k, a if s > 0 else math.pi - a)
             out = (root - SECTIONS[k]['c']).normalized()
             COVERTS.append(feather(root, (-t_b + out * 0.15).normalized(), out, rng.uniform(1.6, 2.0), 0.45, 0.1, 0.45, COVERT))
+for z in (3.95, 3.6):                       # the belly's skirt, hanging over the tops of the thighs
+    k = section_at(z)
+    t_b = (SPINE_PATH[min(k + 1, len(SPINE_PATH) - 1)] - SPINE_PATH[k - 1]).normalized()
+    for a in np.linspace(-math.pi / 2 - 1.3, -math.pi / 2 + 1.3, 9):
+        root = body_surface(k, a)
+        out = (root - SECTIONS[k]['c']).normalized()
+        COVERTS.append(feather(root, (-t_b + out * 0.1).normalized(), out, rng.uniform(1.2, 1.6), 0.45, 0.1, 0.5, COVERT))
 for z in (4.9, 5.4, 5.9):                   # breast feathers, lanceolate, over the keel
     k = section_at(z)
     t_b = (SPINE_PATH[min(k + 1, len(SPINE_PATH) - 1)] - SPINE_PATH[k - 1]).normalized()
@@ -442,10 +441,20 @@ for group, material in ((REMIGES, 'M_Boss_Sturm_Remiges'), (COVERTS, 'M_Boss_Stu
 
 c0 = BEAK_ROOT
 upper = F.spline([c0, c0 + HF * 0.3 + HU * 0.06, c0 + HF * 0.58 - HU * 0.02, c0 + HF * 0.72 - HU * 0.18, c0 + HF * 0.7 - HU * 0.36], 6)
-m0 = HC + HF * 0.4 - HU * 0.2
-lower = F.spline([m0, m0 + HF * 0.3 - HU * 0.04, m0 + HF * 0.46 - HU * 0.02], 5)
-beak = [F.tube('beak', upper, list(np.interp(np.linspace(0, 1, len(upper)), [0, 0.35, 0.65, 0.85, 1], [0.3, 0.26, 0.17, 0.08, 0.012])), 16, flat=0.5),
-        F.tube('mandible', lower, list(np.interp(np.linspace(0, 1, len(lower)), [0, 0.6, 1], [0.15, 0.09, 0.02])), 12, flat=0.8)]
+m0 = HC + HF * 0.42 - HU * 0.15
+lower = F.spline([m0, m0 + HF * 0.28 - HU * 0.03, m0 + HF * 0.44 - HU * 0.01], 5)
+
+
+def raptor_section(f, cu, cv):
+    """A raptor's upper beak in section: a narrow rounded culmen, sides that flare down to the cutting edges, the underside
+    open and shallow over the mandible; toward the hook it thins to a blade."""
+    cv = cv * (0.5 + 0.5 * (1.0 - cu) * 0.5) * (1.0 - 0.35 * F.smoothstep(0.7, 1.0, f))
+    return (cu if cu > 0 else cu * 0.45), cv
+
+
+beak = [F.tube('beak', upper, list(np.interp(np.linspace(0, 1, len(upper)), [0, 0.35, 0.65, 0.85, 1], [0.3, 0.26, 0.17, 0.08, 0.012])), 20,
+               flat=0.62, profile=raptor_section),
+        F.tube('mandible', lower, list(np.interp(np.linspace(0, 1, len(lower)), [0, 0.6, 1], [0.1, 0.065, 0.015])), 12, flat=0.75)]
 BEAK_AXES = ([np.array(c0), np.array(m0)], [np.array(upper[-1]), np.array(lower[-1])])
 UPPER, LOWER = [np.array(p) for p in upper], [np.array(p) for p in lower]
 
@@ -456,12 +465,19 @@ def paint_beak(q, nq):
     t = F.along_axes(q, *BEAK_AXES)
     du, _, ang = F.limb_coords(q, UPPER, np.array(-HU))
     dl = F.limb_coords(q, LOWER, np.array(-HU))[0]
-    lines = F.fbm(np.stack([t * 50.0, q[:, 1] * 6.0, q[:, 2] * 6.0], 1), 3)
-    c = F.mix(np.tile(np.array([0.016, 0.017, 0.02]), (len(q), 1)), np.array([0.06, 0.064, 0.072]), F.smoothstep(0.25, 0.9, t)) * (0.8 + 0.35 * lines)[:, None]
-    tomium = (du < dl) * F.smoothstep(0.5, 0.65, np.abs(ang)) * F.smoothstep(0.95, 0.8, np.abs(ang)) * F.smoothstep(0.2, 0.45, t)
+    lines = F.fbm(np.stack([t * 4.0, ang * 14.0, np.full(len(q), 3.0)], 1), 3)        # keratin grows from the root: fine lines run lengthwise
+    flake = F.smoothstep(0.62, 0.7, F.fbm(np.stack([t * 9.0, ang * 3.0, np.full(len(q), 7.0)], 1), 2))   # old horn lifting in layers
+    c = F.mix(np.tile(np.array([0.016, 0.017, 0.02]), (len(q), 1)), np.array([0.06, 0.064, 0.072]), F.smoothstep(0.35, 0.9, t)) * (0.78 + 0.4 * lines)[:, None]
+    up_side = (du < dl)
+    cere = up_side * F.smoothstep(0.24, 0.3, t) * F.smoothstep(0.46, 0.4, t)            # the bare waxy skin round the root, the nostril in it
+    nare = up_side * F.smoothstep(0.045, 0.02, np.hypot((t - 0.36) * 0.6, (np.abs(ang) - 2.0) * 0.2))
+    tomium = up_side * F.smoothstep(0.5, 0.65, np.abs(ang)) * F.smoothstep(0.95, 0.8, np.abs(ang)) * F.smoothstep(0.3, 0.5, t)
     hone = np.clip(tomium * 0.7 + F.smoothstep(0.93, 0.995, t) * 0.6, 0, 1)
+    c = F.mix(c, np.array([0.045, 0.046, 0.05]), cere)
+    c = F.mix(c, np.array([0.004, 0.004, 0.005]), nare)
     c = F.mix(c, np.array([0.2, 0.21, 0.23]), hone)
-    return (lines - 0.5) * 0.003, c, 0.48 + 0.15 * lines - 0.14 * hone
+    h = (lines - 0.5) * 0.004 - flake * 0.0015 + cere * 0.004 - nare * 0.03
+    return h, c, np.clip(0.56 + 0.2 * (lines - 0.5) + 0.12 * flake - 0.16 * hone + 0.1 * cere, 0.3, 0.85)
 
 
 extra.append(F.bake_part(F.join('beak', beak), 'M_Boss_Sturm_Beak', paint_beak, 512 if QUICK else 2048, 2, 0.012, OPT['tmp']))
