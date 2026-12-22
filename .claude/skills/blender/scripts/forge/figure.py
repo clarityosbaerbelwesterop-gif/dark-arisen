@@ -83,8 +83,8 @@ def material(mat):
         b.inputs['Subsurface Scale'].default_value = {'skin': 0.0045, 'wet': 0.004, 'eye': 0.003}[kind]
         b.inputs['Specular IOR Level'].default_value = 0.42 if kind == 'skin' else 0.5
     if kind == 'hair':
-        b.inputs['Anisotropic'].default_value = 0.7
-        b.inputs['Specular IOR Level'].default_value = 0.35
+        b.inputs['Anisotropic'].default_value = 0.35
+        b.inputs['Specular IOR Level'].default_value = 0.22
         b.inputs['Transmission Weight'].default_value = 0.0
     m.use_backface_culling = False
     return m

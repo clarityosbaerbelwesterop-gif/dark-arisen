@@ -1156,6 +1156,7 @@ def shoot(path, eye, target, lens=40.0, res=(1920, 1080), samples=96, fstop=None
     sc.cycles.samples = samples
     sc.cycles.volume_bounces = 1
     sc.cycles.max_bounces = 6
+    sc.cycles.transparent_max_bounces = 64                      # hair and foliage: strips behind strips behind strips
     denoise = True
     try:
         sc.cycles.use_denoising = True

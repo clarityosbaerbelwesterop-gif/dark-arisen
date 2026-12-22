@@ -74,18 +74,21 @@ def triangulate(faces):
 # ------------------------------------------------------------------ subdivision as a linear map
 
 def catmull(faces, uvfaces, n, nuv):
-    """One Catmull-Clark step. Returns new quads, their uv quads, and sparse maps S (vertices) and T (uv): new = S @ old. Old points come first,
-    so everything defined on the body (positions, morphs, weights) goes through the same two matrices."""
+    """One Catmull-Clark step. Returns the new quads, their uv quads, sparse maps S (vertices) and T (uv) with new = S @ old, the old edges
+    (edge k's new point is row n + k) and each new quad's old face. Old points come first, so everything defined on the body (positions,
+    morphs, weights) goes through the same two matrices."""
+    flat = lambda fs: fs.ravel() if isinstance(fs, np.ndarray) else np.concatenate([np.array(f) for f in fs])
+
     def edges(fs):
-        a = np.concatenate([np.array(f) for f in fs])
-        b = np.concatenate([np.roll(np.array(f), -1) for f in fs])
+        a = flat(fs)
+        b = np.roll(fs, -1, 1).ravel() if isinstance(fs, np.ndarray) else np.concatenate([np.roll(np.array(f), -1) for f in fs])
         e = np.sort(np.stack([a, b], 1), 1)
         u, inv = np.unique(e, axis=0, return_inverse=True)
         return u, inv.ravel()
-    size = np.array([len(f) for f in faces])
+    size = np.full(len(faces), faces.shape[1]) if isinstance(faces, np.ndarray) else np.array([len(f) for f in faces])
     start = np.concatenate([[0], np.cumsum(size)[:-1]])
     corner_face = np.repeat(np.arange(len(faces)), size)
-    corners = np.concatenate([np.array(f) for f in faces])
+    corners = flat(faces)
     m = len(faces)
     U, inv = edges(faces)
     ne = len(U)
@@ -109,7 +112,7 @@ def catmull(faces, uvfaces, n, nuv):
     BE = VE @ sp.diags(1 - inner) @ EV                                             # on a border: 6/8 self + 1/8 of both border neighbours
     Sv = Sv + sp.diags(np.where(crease, 0.125, 0)) @ BE + sp.diags(np.where(crease, 0.5, 0)) + sp.diags(np.where(~interior & ~crease, 1.0, 0))
     S = sp.vstack([Sv, Se, Sf]).tocsr()
-    uc = np.concatenate([np.array(f) for f in uvfaces])
+    uc = flat(uvfaces)
     UU, uinv = edges(uvfaces)
     T = sp.vstack([sp.identity(nuv), sp.csr_matrix((np.full(2 * len(UU), 0.5), (np.repeat(np.arange(len(UU)), 2), UU.ravel())), (len(UU), nuv)),
                    sp.csr_matrix((1.0 / size[corner_face], (corner_face, uc)), (m, nuv))]).tocsr()
@@ -117,7 +120,47 @@ def catmull(faces, uvfaces, n, nuv):
     prev[start] = start + size - 1
     q = np.stack([corners, n + inv, n + ne + corner_face, n + inv[prev]], 1)
     t = np.stack([uc, nuv + uinv, nuv + len(UU) + corner_face, nuv + uinv[prev]], 1)
-    return q, t, S, T
+    return q, t, S, T, U, corner_face
+
+
+class Surface:
+    """The whole body skin subdivided as one piece: parts cut from it share positions and normals along every cut."""
+
+    def __init__(self, body):
+        B = H.base()
+        self.b = body
+        fs = [B.faces[i] for i in B.groups['body']]
+        self.faces = [tuple(v for v, _ in f) for f in fs]
+        self.uvf = [tuple(t for _, t in f) for f in fs]
+        self.n, self.nuv = len(body.v), len(B.uv)
+        self.q1, self.t1, self.S1, self.T1, self.edge, self.of = catmull(self.faces, self.uvf, self.n, self.nuv)
+        q2, _, S2, _, _, _ = catmull(self.q1, self.t1, self.S1.shape[0], self.T1.shape[0])
+        fine = S2 @ (self.S1 @ body.v)
+        self.normal = normals(fine, np.concatenate([q2[:, [0, 1, 2]], q2[:, [0, 2, 3]]]))[:self.S1.shape[0]]
+
+    def cut(self, keep, level, other=None):
+        """The faces of a boolean selection at level 0 or 1: (quads, uv quads, S, T, normals). Where a level 1 part meets faces that stay at level 0
+        (other), its edge points are put on the straight edge, so no crack opens between them."""
+        if level == 0:
+            ids = np.nonzero(keep)[0]
+            return [self.faces[i] for i in ids], [self.uvf[i] for i in ids], self.S1, self.T1, self.normal
+        S, N = self.S1, self.normal
+        if other is not None and other.any():
+            key = lambda e: e[:, 0].astype(np.int64) * self.n + e[:, 1]
+            side = lambda sel: np.unique(key(np.sort(np.array([(f[i], f[(i + 1) % len(f)]) for j in np.nonzero(sel)[0] for f in (self.faces[j],) for i in range(len(f))]), 1)))
+            e = np.nonzero(np.isin(key(self.edge), np.intersect1d(side(keep), side(other))))[0]
+            if len(e):
+                M = sp.identity(S.shape[0], format='lil')
+                N = N.copy()
+                for k in e:
+                    a, b = self.edge[k]
+                    r = self.n + k
+                    M[r, r], M[r, a], M[r, b] = 0.0, 0.5, 0.5
+                    N[r] = N[a] + N[b]
+                N = N / np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
+                S = (M.tocsr() @ S).tocsr()
+        k = keep[self.of]
+        return self.q1[k], self.t1[k], S, self.T1, N
 
 
 # ------------------------------------------------------------------ where things are on a face
@@ -131,8 +174,8 @@ def bump(p, c, r):
 def scalp_line(b, phi):
     """Elevation (radians, seen from the crown) of the hairline at azimuth phi (0 in front, pi behind); hair grows above it."""
     d = math.pi / 180
-    return np.interp(np.abs(phi), np.array([0, 22, 40, 52, 66, 78, 88, 100, 112, 126, 145, 180]) * d,
-                     np.array([42, 43, 40, 30, 16, -2, -4, 6, -14, -34, -44, -46]) * d)
+    return np.interp(np.abs(phi), np.array([0, 22, 40, 52, 64, 73, 80, 90, 97, 112, 126, 145, 180]) * d,
+                     np.array([39, 40.5, 39, 30, 17, 5, -13, -17, 2, -14, -34, -44, -46]) * d)
 
 
 def scalp(b, p, soft=0.09):
@@ -218,10 +261,28 @@ def islands():
     return out
 
 
-# island -> (scale, corner u, corner v) in its set; the head set carries everything seen close
-LAYOUT = {'head': {'head': (1.45, 0.004, 0.006), 'handA': (1.28, 0.535, 0.745), 'handB': (1.28, 0.767, 0.745), 'mouth': (0.7, 0.56, 0.6), 'socketA': (0.6, 0.75, 0.62),
-                   'socketB': (0.6, 0.83, 0.62)},
-          'body': {'main': (1.0, 0.004, 0.13), 'footA': (0.75, 0.01, 0.004), 'footB': (0.75, 0.2, 0.004)}}
+def warp(x, lo, hi, k, soft=0.10):
+    """A smooth monotone map of 0..1 onto itself that spends k times the texels between lo and hi."""
+    g = np.linspace(0, 1, 2001)
+    d = 1 + (k - 1) * F.smoothstep(lo - soft, lo + soft, g) * F.smoothstep(hi + soft, hi - soft, g)
+    c = np.concatenate([[0], np.cumsum((d[1:] + d[:-1]) / 2)])
+    return np.interp(x, g, c / c[-1])
+
+
+# island -> (scale u, scale v, corner u, corner v) in its set (v up). The head set carries the face and is a person's own; the body set (hands large,
+# the covered rest small) can be shared by people of one build and skin.
+LAYOUT = {'head': {'head': (2.44, 1.46, 0.004, 0.008), 'mouth': (0.62, 0.62, 0.880, 0.02), 'socketA': (0.6, 0.6, 0.880, 0.16), 'socketB': (0.6, 0.6, 0.880, 0.30)},
+          'body': {'main': (0.62, 0.62, 0.006, 0.474), 'handA': (2.0, 2.0, 0.490, 0.605), 'handB': (2.0, 2.0, 0.490, 0.212), 'footA': (1.32, 1.32, 0.008, 0.245),
+                   'footB': (1.32, 1.32, 0.008, 0.012)}}
+
+
+def place(kind, island, uv, lo, hi):
+    """Photo uv of an island to its place in the set."""
+    su, sv, u0, v0 = LAYOUT[kind][island]
+    q = (uv - lo) / (hi - lo)
+    if island == 'head':
+        q = np.stack([warp(q[:, 0], 0.45, 0.875, 2.2), warp(q[:, 1], 0.33, 0.67, 2.2)], 1)
+    return q * (hi - lo) * (su, sv) + (u0, v0)
 
 
 class Skin:
@@ -243,61 +304,48 @@ class Skin:
     def parts(self):
         out = []
         isl = islands()
+        n = len(self.visible)
+        self.surface = Surface(self.b)
+        kind_of = np.full(n, '', dtype=object)
+        where = np.full(n, '', dtype=object)
         for kind, lay in LAYOUT.items():
-            ids = np.concatenate([isl[k][0] for k in lay if k in isl])
-            where = np.concatenate([[k] * len(isl[k][0]) for k in lay if k in isl])
-            keep = self.visible[ids]
-            if keep.sum() < 8:
-                continue
-            out.append(self._part(kind, ids[keep], where[keep], isl))
+            for k in lay:
+                if k in isl:
+                    kind_of[isl[k][0]], where[isl[k][0]] = kind, k
+        if (kind_of == '').any():
+            raise SystemExit(f'skin: {int((kind_of == "").sum())} faces belong to no texture set')
+        for kind in LAYOUT:
+            keep = (kind_of == kind) & self.visible
+            if keep.sum() >= 8:
+                out.append(self._part(kind, keep, where, isl, (kind_of != kind) & self.visible))
         return out
 
     # -------------------------------------------------- one set
-    def _part(self, kind, ids, where, isl):
-        B, b = H.base(), self.b
-        fs = [B.faces[B.groups['body'][i]] for i in ids]
-        faces, uvf = [tuple(v for v, _ in f) for f in fs], [tuple(t for _, t in f) for f in fs]
-        used = np.unique(np.concatenate([np.array(f) for f in faces]))
-        back = -np.ones(len(b.v), int)
-        back[used] = np.arange(len(used))
-        faces = [tuple(back[list(f)]) for f in faces]
-        ut = np.unique(np.concatenate([np.array(f) for f in uvf]))
-        tb = -np.ones(len(B.uv), int)
-        tb[ut] = np.arange(len(ut))
-        uvn = np.zeros((len(ut), 2))
-        for k in np.unique(where):
-            s, u0, v0 = LAYOUT[kind][k]
-            t = np.unique(np.concatenate([np.array(uvf[i]) for i in np.nonzero(where == k)[0]]))
-            uvn[tb[t]] = (B.uv[t] - isl[k][1]) * s + (u0, v0)
-        uvf = [tuple(tb[list(f)]) for f in uvf]
-        photo = B.uv[ut]
-        S, T = sp.identity(len(used)).tocsr(), sp.identity(len(ut)).tocsr()
-        nv, nt = len(used), len(ut)
-        levels = self.levels if kind == 'head' else max(0, self.levels - 1)
-        fine = None
-        for l in range(levels + 2):                          # two levels past the game mesh give the smooth surface its normals
-            if l == levels:
-                game = (faces if l == 0 else quads, uvf if l == 0 else uvq, S, T)
-            quads, uvq, s, t = catmull(faces if l == 0 else list(quads), uvf if l == 0 else list(uvq), nv, nt)
-            S, T = (s @ S).tocsr(), (t @ T).tocsr()
-            nv, nt = S.shape[0], T.shape[0]
-        fine = (quads, S)
-        gf, gu, S, T = game
-        v = S @ b.v[used]
-        vf = fine[1] @ b.v[used]
-        nrm = normals(vf, np.concatenate([fine[0][:, [0, 1, 2]], fine[0][:, [0, 2, 3]]]))[:len(v)]
-        uv, ph = T @ uvn, T @ photo
+    def _part(self, kind, keep, where, isl, other):
+        B, b, X = H.base(), self.b, self.surface
+        level = self.levels if kind == 'head' else 0
+        gf, gu, S, T, nrm = X.cut(keep, level, other)
+        uvn = np.zeros((len(B.uv), 2))
+        for k in np.unique(where[keep]):
+            t = np.unique(np.concatenate([np.array(X.uvf[i]) for i in np.nonzero(keep & (where == k))[0]]))
+            uvn[t] = place(kind, k, B.uv[t], isl[k][1], isl[k][2])
         tri, ttri = triangulate(gf), triangulate(gu)
-        attr = np.stack([S @ self.masks[k][used] for k in self.masks], 1).astype(np.float32)
+        used, tri = np.unique(tri, return_inverse=True)
+        tused, ttri = np.unique(ttri, return_inverse=True)
+        tri, ttri = tri.reshape(-1, 3), ttri.reshape(-1, 3)
+        S, T, nrm = S[used], T[tused], nrm[used]
+        v = S @ b.v
+        uv, ph = T @ uvn, T @ B.uv
+        attr = np.stack([S @ self.masks[k] for k in self.masks], 1).astype(np.float32)
         mat = self._textures(kind, v, nrm, tri, uv, ph, ttri, attr)
         # split vertices where the uv has a seam: one output vertex per (vertex, uv) pair
         pair = tri.ravel().astype(np.int64) * (len(uv) + 1) + ttri.ravel()
         u, first, inv = np.unique(pair, return_index=True, return_inverse=True)
         vi, ti = tri.ravel()[first], ttri.ravel()[first]
-        w = np.asarray(S @ b.w[used])
+        w = np.asarray(S @ b.w)
         delta = {}
         for unit in H.UNITS:
-            d = np.asarray(S @ b.expression({unit: 1.0})[used])
+            d = np.asarray(S @ b.expression({unit: 1.0}))
             if np.abs(d).max() > 2e-5:
                 delta[unit] = d[vi]
         return Part(f'{self.name}_{kind}', v[vi], nrm[vi], uv[ti], inv.reshape(-1, 3), w[vi], mat, delta)
@@ -327,8 +375,7 @@ class Skin:
         hp = lum / np.maximum(jit.blur(lum, 5.0), 1e-3) - 1.0                              # folds and lines, 0.4 to 4 mm wide
         fold = jit.sample(np.ascontiguousarray(hp[..., None]), u0, v0)[:, 0]
         col = np.clip(jit.sample(img, u0, v0), 0.0, 1.0)
-        front = (m['cheek'] + m['forehead']) * (1 - m['scalp'])
-        ref = np.average(col, axis=0, weights=np.maximum(front, 1e-6)) if front.max() > 0.2 else self._tone_ref(img)
+        ref = self._tone_ref(img)
         # -- height, metres
         g = lambda s, o=4, sd=0: jit.fbm(P, np.full(3, s, np.float32) if np.isscalar(s) else np.asarray(s, np.float32), o, 0.5, sd + 31 * L['seed'])
         w = lambda s, sd=0: jit.worley(P, np.full(3, s, np.float32) if np.isscalar(s) else np.asarray(s, np.float32), 1.0, sd + 57 * L['seed'])
@@ -342,18 +389,18 @@ class Skin:
         coarse = np.clip(m['nose'] * 1.1 + m['cheek'] * 0.75 + m['chin'] * 0.6 + m['forehead'] * 0.35, 0, 1)
         if kind == 'head':
             f1, f2, idp = w(1 / 0.00105)
-            pit = F.smoothstep(0.42, 0.08, f1) * (0.35 + 0.65 * idp)
-            lines = F.smoothstep(0.16, 0.0, f2 - f1)
-            h -= (1 - smooth) * (0.000045 + 0.00007 * coarse) * pit
-            h -= (1 - smooth) * 0.000022 * lines * (1 - 0.5 * coarse)
-            f1, _, idn = w(1 / 0.0022, 3)                                                 # the few big pores of nose and cheeks
-            big = F.smoothstep(0.30, 0.06, f1) * (idn > 0.35)
-            h -= 0.00011 * big * np.clip(m['nose'] * 1.3 + 0.5 * m['cheek'], 0, 1)
+            pit = F.smoothstep(0.36, 0.06, f1) * (0.25 + 0.75 * idp)
+            lines = F.smoothstep(0.20, 0.0, f2 - f1)
+            h -= (1 - smooth) * (0.00007 + 0.00016 * coarse) * pit
+            h -= (1 - smooth) * 0.000045 * lines * (1 - 0.4 * coarse)
+            f1, _, idn = w(1 / 0.0021, 3)                                                 # the few big pores of nose and cheeks
+            big = F.smoothstep(0.26, 0.05, f1) * (idn > 0.35)
+            h -= 0.00024 * big * np.clip(m['nose'] * 1.3 + 0.55 * m['cheek'] + 0.3 * m['chin'], 0, 1)
         else:
             f1, f2, _ = w(1 / 0.0021)
             h -= 0.00006 * F.smoothstep(0.2, 0.0, f2 - f1)
             pit = lines = big = np.zeros_like(h)
-        h += (g(1 / 0.0032, 3) - 0.5) * 0.00016 * (1 - smooth)                            # soft unevenness under the light
+        h += (g(1 / 0.0030, 3) - 0.5) * 0.00030 * (1 - smooth)                            # soft unevenness under the light
         h += (g(1 / 0.012, 3, 5) - 0.5) * 0.00055 * (0.4 + L['weathered']) * (1 - smooth)
         # hands: skin lines across the knuckles, tendons and veins on the back
         back = np.clip(N[:, 2] * 1.4 + 0.1, 0, 1) * m['hand']
@@ -363,9 +410,9 @@ class Skin:
         vein = np.clip(vein, 0, 1) ** 1.5
         h += vein * 0.0007 * L['veins'] * np.clip(back + 0.8 * (1 - m['hand']) * (kind == 'body'), 0, 1)
         # lips: fine vertical creases, a firm edge
-        yy = P[:, 1] + (g(1 / 0.006, 2, 8) - 0.5) * 0.0016
-        crease = np.abs(np.sin(yy / 0.0016 * math.pi + 2.2 * g(1 / 0.004, 2, 9))) ** 0.45
-        h -= m['lips'] * (1 - crease) * 0.00022
+        rid = lambda sy, sz, sd: 1 - np.abs(g((1 / 0.012, 1 / sy, 1 / sz), 2, sd) * 2 - 1)
+        crease = np.clip(rid(0.0030, 0.020, 8) ** 5 + 0.6 * rid(0.0015, 0.010, 9) ** 5, 0, 1)
+        h -= m['lips'] * crease * 0.00034
         h += F.smoothstep(0.05, 0.4, m['lips']) * F.smoothstep(0.95, 0.5, m['lips']) * 0.00008
         # wrinkles from the person's years: brow furrows, crow's feet, the glabella
         if kind == 'head' and L['wrinkles'] > 0.05:
@@ -395,9 +442,9 @@ class Skin:
         nail = np.clip(m['fingernails'] + m['toenails'], 0, 1)
         c = F.mix(c, c * np.array([1.12, 0.98, 0.96], np.float32), nail)
         # -- roughness
-        r = 0.52 - 0.13 * L['sheen'] * np.clip(m['nose'] + 0.8 * m['forehead'] + 0.5 * m['chin'], 0, 1) - 0.05 * L['sheen'] * m['cheek']
-        r = r + 0.10 * (g(1 / 0.0016, 2, 51) - 0.5) + 0.08 * pit + 0.10 * L['weathered'] * m['forehead'] * 0.4 + 0.10 * m['neck'] + 0.10 * m['hand']
-        r = F.mix(r[:, None], np.full((len(r), 1), 0.30, np.float32), m['lips'] * 0.8)[:, 0]
+        r = 0.50 - 0.34 * L['sheen'] * np.clip(m['nose'] + 0.75 * m['forehead'] + 0.5 * m['chin'], 0, 1) - 0.20 * L['sheen'] * np.clip(m['cheek'] + 0.5 * m['underlid'], 0, 1)
+        r = r + 0.16 * (g(1 / 0.0016, 2, 51) - 0.5) + 0.12 * (g(1 / 0.011, 3, 52) - 0.5) + 0.14 * pit + 0.10 * L['weathered'] * m['forehead'] * 0.4 + 0.10 * m['neck'] + 0.10 * m['hand']
+        r = F.mix(r[:, None], (0.30 + 0.25 * crease)[:, None].astype(np.float32), m['lips'] * 0.85)[:, 0]
         r = np.where(inner > 0.3, 0.18, r)
         r = F.mix(r[:, None], np.full((len(r), 1), 0.28, np.float32), nail)[:, 0]
         # -- hair in the skin: stubble, a shaved scalp, the ground under the brows
@@ -529,11 +576,13 @@ class Skin:
 
 # ------------------------------------------------------------------ eyes
 
-def eye_texture(path, iris, size=2048, seed=1, blood=0.25, age=0.2):
-    """An eye in the layout of MakeHuman's high-poly eyes: a fibrous iris with a dark limbus and collarette, a sclera with vessels."""
+def eye_texture(path, iris, size=2048, seed=1, blood=0.25, age=0.2, up=((0, -1), (0, -1))):
+    """An eye in the layout of MakeHuman's high-poly eyes: a fibrous iris with a dark limbus and collarette, a sclera with vessels, and the shade the
+    lids and lashes throw on the ball. up: per eye, the direction in the picture (x right, y down) that points to the brow."""
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float32) / size
-    out = np.full((size, size, 3), 0.62, np.float32)
+    out = np.full((size, size, 3), 0.42, np.float32)
     ref = lin(iris)
+    ref = 0.85 * (0.60 * ref + 0.40 * float(ref @ np.array([0.21, 0.72, 0.07])) * np.array([1.12, 1.0, 0.76], np.float32))      # no eye is as pure as its name
     for k, (cx, cy) in enumerate(((0.7055, 0.2960), (0.2925, 0.7010))):
         dx, dy = xx - cx, yy - cy
         rr = np.hypot(dx, dy) / 0.1125                                            # 1 at the limbus
@@ -541,27 +590,33 @@ def eye_texture(path, iris, size=2048, seed=1, blood=0.25, age=0.2):
         on = rr < 2.62
         r, t = rr[on], th[on]
         polar = np.stack([np.cos(t) * 9, np.sin(t) * 9, r * 1.1], 1).astype(np.float32)
-        fib = jit.fbm(polar * np.array([5, 5, 1.0], np.float32), np.ones(3, np.float32), 4, 0.6, seed + 7 * k)
-        fine = jit.fbm(polar * np.array([14, 14, 1.6], np.float32), np.ones(3, np.float32), 3, 0.6, seed + 3 + 7 * k)
-        fibre = np.clip(0.5 + 1.7 * (0.55 * fib + 0.45 * fine - 0.5), 0, 1)
-        pupil = 0.285 + 0.012 * (fib - 0.5)
-        col = ref[None] * (0.45 + 1.25 * fibre[:, None] ** 1.3)
-        warm = np.exp(-((r - 0.40) / 0.10) ** 2) * (0.5 + 0.9 * fine)              # the collarette, warmer in light eyes
-        col = F.mix(col, col * np.array([1.5, 1.12, 0.62], np.float32) + np.array([0.02, 0.012, 0.0], np.float32), np.clip(warm, 0, 1) * 0.6)
-        crypt = F.smoothstep(0.34, 0.2, fib) * F.smoothstep(0.35, 0.5, r) * F.smoothstep(0.95, 0.75, r)
-        col = col * (1 - 0.55 * crypt[:, None])
-        col = col * (1 - 0.78 * F.smoothstep(0.76, 1.0, r + 0.05 * (fib - 0.5))[:, None])
-        col = F.mix(col, np.full_like(col, 0.0015), F.smoothstep(pupil + 0.02, pupil - 0.01, r))
+        one = np.ones(3, np.float32)
+        fib = jit.fbm(polar * np.array([5, 5, 1.0], np.float32), one, 4, 0.6, seed + 7 * k)
+        fine = jit.fbm(polar * np.array([14, 14, 1.6], np.float32), one, 3, 0.6, seed + 3 + 7 * k)
+        fibre = np.clip(0.5 + 1.9 * (0.55 * fib + 0.45 * fine - 0.5), 0, 1)
+        pupil = 0.300 + 0.012 * (fib - 0.5)
+        col = ref[None] * (0.35 + 1.35 * fibre[:, None] ** 1.4)
+        warm = np.exp(-((r - 0.42) / 0.10) ** 2) * (0.4 + 0.9 * fine)              # the collarette, warmer in light eyes
+        col = F.mix(col, col * np.array([1.6, 1.10, 0.58], np.float32) + np.array([0.018, 0.010, 0.0], np.float32), np.clip(warm, 0, 1) * 0.7)
+        crypt = F.smoothstep(0.36, 0.2, fib) * F.smoothstep(0.35, 0.5, r) * F.smoothstep(0.95, 0.75, r)
+        col = col * (1 - 0.6 * crypt[:, None])
+        col = col * (1 - 0.82 * F.smoothstep(0.72, 1.0, r + 0.06 * (fib - 0.5))[:, None])
+        col = F.mix(col, np.full_like(col, 0.0012), F.smoothstep(pupil + 0.02, pupil - 0.01, r))
         sc = np.stack([dx[on], dy[on], np.zeros(on.sum(), np.float32)], 1).astype(np.float32)
-        white = np.array([0.66, 0.60, 0.56], np.float32) * (0.93 + 0.14 * jit.fbm(sc, np.full(3, 24, np.float32), 4, 0.5, seed + 11)[:, None])
+        white = np.array([0.47, 0.42, 0.385], np.float32) * (0.90 + 0.20 * jit.fbm(sc, np.full(3, 24, np.float32), 4, 0.5, seed + 11)[:, None])
         white = white * (1 - 0.8 * age * np.array([0.0, 0.10, 0.32], np.float32))
-        ridge = 1 - np.abs(jit.fbm(np.stack([np.cos(t) * 3.2, np.sin(t) * 3.2, r * 2.6], 1).astype(np.float32), np.ones(3, np.float32), 5, 0.62, seed + 19 + k) * 2 - 1)
-        ves = F.smoothstep(0.955, 0.992, ridge) * F.smoothstep(1.2, 2.0, r)
-        white = F.mix(white, np.broadcast_to(np.array([0.46, 0.10, 0.075], np.float32), white.shape), np.clip(ves * (0.25 + blood), 0, 0.8))
-        white = white * (1 - F.smoothstep(1.5, 2.6, r)[:, None] * np.array([0.10, 0.36, 0.40], np.float32))
-        edge = F.smoothstep(0.93, 1.07, r + 0.03 * (fib - 0.5))
+        ridge = 1 - np.abs(jit.fbm(np.stack([np.cos(t) * 3.2, np.sin(t) * 3.2, r * 2.6], 1).astype(np.float32), one, 5, 0.62, seed + 19 + k) * 2 - 1)
+        ves = F.smoothstep(0.955, 0.992, ridge) * F.smoothstep(1.15, 1.8, r)
+        white = F.mix(white, np.broadcast_to(np.array([0.36, 0.085, 0.065], np.float32), white.shape), np.clip(ves * (0.25 + blood), 0, 0.8))
+        white = white * (1 - F.smoothstep(1.35, 2.3, r)[:, None] * np.array([0.16, 0.42, 0.46], np.float32))
+        edge = F.smoothstep(0.90, 1.10, r + 0.03 * (fib - 0.5))                     # the limbus is soft
         col = F.mix(col, white, edge)
-        out[on] = col
+        ux, uy = up[k]
+        a = (dx[on] * ux + dy[on] * uy) / 0.1125                                  # towards the brow, in iris radii
+        shade = 1 - 0.62 * F.smoothstep(0.15, 1.15, a) - 0.22 * F.smoothstep(-0.55, -1.25, a)
+        side = np.abs(dx[on] * uy - dy[on] * ux) / 0.1125
+        shade = shade * (1 - 0.45 * F.smoothstep(1.2, 2.2, side))
+        out[on] = col * shade[:, None]
     r = np.hypot(xx - 0.935, yy - 0.935)
     out[r < 0.075] = 0.0
     return save(path, srgb(out))
@@ -593,7 +648,15 @@ def eyes(body, name, out, iris=(0.30, 0.20, 0.12), seed=1, blood=0.25, age=0.2, 
     p = H.Proxy(body, path)
     uv = np.array([np.mean([p.uv[t] for _, t in f], 0) for f in p.faces])
     clear = (uv[:, 0] > 0.87) & (uv[:, 1] < 0.13)
-    tex = eye_texture(os.path.join(out, f'{name}_eye.jpg'), iris, size, seed, blood, age)
+    up = []
+    for cx, cy in ((0.7055, 0.2960), (0.2925, 0.7010)):                       # which way the brow lies in the picture, read from the ball itself
+        pairs = [(v, t) for i, f in enumerate(p.faces) if not clear[i] for v, t in f]
+        vv, tt = np.array([p.v[v] for v, _ in pairs]), np.array([(p.uv[t][0], 1 - p.uv[t][1]) for _, t in pairs])
+        near = np.hypot(tt[:, 0] - cx, tt[:, 1] - cy) < 0.14
+        z = vv[near, 2] - vv[near, 2].mean()
+        d = ((tt[near] - tt[near].mean(0)) * z[:, None]).sum(0)
+        up.append(tuple(d / np.linalg.norm(d)))
+    tex = eye_texture(os.path.join(out, f'{name}_eye.jpg'), iris, size, seed, blood, age, up)
     ball, _ = _proxy_part(body, path, f'{name}_eyes', dict(name=f'M_{name}_eyes', base=tex, rough=0.12, kind='eye'), ~clear)
     glass, _ = _proxy_part(body, path, f'{name}_cornea', dict(name=f'M_{name}_cornea', factor=(1, 1, 1), opacity=0.06, alpha='BLEND', rough=0.02, kind='cornea'), clear)
     return [ball, glass]
