@@ -118,9 +118,9 @@ A render that fails any of these is reported as DEPARTS with the item named, nev
 
 | # | Set | Replaces | State |
 |---|---|---|---|
-| Q1 | Creature bosses (6) | `SM_Art_Creature_*` | Jaw of the Mire built; Ashen Wyrm scripted |
-| Q2 | Rexa's building kit: TC1-TC7, landmarks, wall, arches | `SM_Art_Settlement_*` | open |
-| Q3 | Cast: skin, hair, cloth and faces over the MakeHuman base; the human bosses | `SK_Art_*` | open |
+| Q1 | Creature bosses (6) | `SM_Art_Creature_*` | Jaw of the Mire and Ashen Wyrm built. Jungle Warden, Caldera Titan and Sturmkralle forged and reviewed at full quality on 2026-12-21: DEPARTS (tube-like limbs, no anatomy under the plates, a parrot-like head). The Warden and the Titan are rebuilt on the human base (Q3), Sturmkralle's head and Havfrue Modor are reworked; until then the Titan has no model in the game (its ArtKit version is retired) |
+| Q2 | Rexa's building kit: TC1-TC7, landmarks, wall, arches | `SM_Art_Settlement_*` | TC1 built: six town houses (`SM_Bld_Rexa_TC1_V0`-`V5`, 18-28 k triangles, 2K maps) on the footprints of the ArtKit houses they replace; MATCHES (`Docs/Images/Buildings/`). TC2-TC7, landmarks, wall and arches open |
+| Q3 | Cast: skin, hair, cloth and faces over the MakeHuman base; the human bosses | `SK_Art_*` | in work: body, skin, eyes and the actor writer run (`forge/human.py`, `skin.py`, `figure.py`); hair, clothes and the cast are next |
 | Q4 | Weapons and props | `SM_Art_Weapon_*`, street furniture | open |
 | Q5 | Motion: the mocap clips cleaned and retargeted in Blender; creature rigs | motion library | open |
 | Q6 | Cutscenes: blocked, lit and shot in Blender from the cutscene register | Cinematics register (data only) | open |

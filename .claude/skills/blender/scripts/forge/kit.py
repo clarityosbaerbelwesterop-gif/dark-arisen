@@ -488,7 +488,7 @@ def build(v):
                 else:
                     leaf = [(u - r, 0.0), (u - g, 0.0), (u - g, h), (u - r, h)] if s < 0 else [(u + g, 0.0), (u + r, 0.0), (u + r, h), (u + g, h)]
                 ob = tag(fprism('door', f, leaf, -R - 0.08, -R), grain=(0, 0, 1), painted=1.0, kind=1)
-                ob['voxel'] = 0.012
+                ob['voxel'] = 0.006
                 wood.append(ob)
             if kind == 'door':
                 for zz in (0.9, 1.6):
@@ -550,8 +550,10 @@ def build(v):
                     (0.25, zf - 0.42), (0.0, zf - 0.48)]
             v3 = [f.at(uu - 0.06, z, d) for d, z in prof] + [f.at(uu + 0.06, z, d) for d, z in prof]
             m = len(prof)
-            wood.append(tag(F.new_obj('cane', v3, [tuple(range(m)), tuple(range(2 * m - 1, m - 1, -1))] +
-                                      [(i, (i + 1) % m, m + (i + 1) % m, m + i) for i in range(m)]), grain=f.n, kind=4))
+            ob = tag(F.new_obj('cane', v3, [tuple(range(m)), tuple(range(2 * m - 1, m - 1, -1))] +
+                               [(i, (i + 1) % m, m + (i + 1) % m, m + i) for i in range(m)]), grain=f.n, kind=4)
+            ob['voxel'] = 0.008                                                    # its carved sides are one n-gon each: remeshed even
+            wood.append(ob)
         prof = [(0.0, 0.028), (0.08, 0.03), (0.12, 0.02), (0.2, 0.036), (0.3, 0.022), (0.55, 0.03), (0.7, 0.02), (0.85, 0.028), (1.0, 0.026)]
         posts = []
         for uu in np.arange(-half + 0.06, half - 0.02, 0.13):
@@ -615,12 +617,12 @@ def build(v):
             else:
                 hi = densify(F.duplicate(o, o.name + '_h'), step)
             highs.append(hi)
-        high = F.subdivide(F.join(material + '_high', highs), 1, simple=True)
+        high = F.join(material + '_high', highs)         # no subdivision modifier here: it runs out of memory on the canes' n-gons
         low = F.join(material + '_low', objs)
         return bake_pair(high, low, paint, material, res, 0.012)
 
-    wood_low = hard(wood, f'M_Bld_Rexa_TC1_V{v}_Wood', paint_wood, 512 if QUICK else 2048, 0.05 if QUICK else 0.025)
-    iron_low = hard(iron, f'M_Bld_Rexa_TC1_V{v}_Iron', paint_iron, 256 if QUICK else 1024, 0.04)
+    wood_low = hard(wood, f'M_Bld_Rexa_TC1_V{v}_Wood', paint_wood, 512 if QUICK else 2048, 0.025 if QUICK else 0.0125)
+    iron_low = hard(iron, f'M_Bld_Rexa_TC1_V{v}_Iron', paint_iron, 256 if QUICK else 1024, 0.02)
     glass_low = F.join('glass', glass)
     F.assign(glass_low, F.flat_material(f'M_Bld_Rexa_TC1_V{v}_Glass', (0.012, 0.016, 0.02), rough=0.12))
     for ob in (wood_low, iron_low):
@@ -648,8 +650,9 @@ def present(v, dims):
         F.shoot(os.path.join(SHOTS, f'Rexa_TC1_V{v}{suffix}.png'), eye, target, lens, (960, 540) if QUICK else (1920, 1080), 24 if QUICK else 96)
 
 
-for v in VARIANTS:
-    F.reset()
-    house, dims = build(v)
-    present(v, dims)
-F.done()
+if __name__ == '__main__':                      # stilt.py and the other kits borrow the joinery above without building Rexa
+    for v in VARIANTS:
+        F.reset()
+        house, dims = build(v)
+        present(v, dims)
+    F.done()

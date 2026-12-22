@@ -26,7 +26,8 @@ The scripts below are development tooling for the assistant. They live outside `
 
 1. Blender: `blender --version` (the container's apt package, 4.0+). If missing: `apt-get install -y blender`, or a
    Python venv with the `bpy` wheel (`python3 -m venv <scratch>/bpyenv && <scratch>/bpyenv/bin/pip install bpy==4.2.0`)
-   and run the scripts with `<scratch>/bpyenv/bin/python <script> -- <args>`.
+   and run the scripts with `<scratch>/bpyenv/bin/python <script> -- <args>`. The forge (section 6) also needs
+   `scipy`, `scikit-image`, `pillow` and `numba` in the same environment.
 2. The ops tool: `cmake -S Tools/o3de -B build/ops -DCMAKE_BUILD_TYPE=Release && cmake --build build/ops`.
 3. Content the renders read (git-ignored or fetched, never hand-made):
    - `build/ops/DarkArisenO3DE fetch-art`: the CC0 scans and the HDRI sky pinned in `ContentSource/ThirdParty/PolyHaven/Scanned.lock`;
@@ -131,5 +132,11 @@ Run a boss: `<python with bpy> .claude/skills/blender/scripts/forge/<boss>.py --
   render still runs, prints `NOT DENOISED` and raises the samples; do not present such a render as final.
 - `--quick` is a coarse pass to check forms and lighting (about two minutes). A quick render is never the evidence.
 - The verdict vocabulary of section 4 applies. What a still cannot show (rig, motion, fight effects) is NOT ASSESSED.
+- **Buildings:** `kit.py` forges the pieces of `production/levels/rexa-city/layout.md` 4 on the ArtKit's footprints
+  (`-- --variant 0..5`) into `Assets/Art/Buildings/`.
+- **People:** `human.py` (MakeHuman's CC0 body, targets, proxies, poses), `skin.py` (per-texel skin and eyes),
+  `figure.py` (Blender look and the skinned actor glTF with the game's 163 joints and 34 face morphs), `jit.py` (numba
+  kernels). `sources.py` fetches every outside CC0 pack by URL and SHA-256 into `FORGE_CACHE`; a pack that is missing
+  or altered stops the run, it is never skipped.
 - The forge output is not byte-identical across Blender versions, so the glTF is committed and `materialize --check`
   does not cover it. Rebuild a boss only on purpose, and say which Blender built it in the commit.

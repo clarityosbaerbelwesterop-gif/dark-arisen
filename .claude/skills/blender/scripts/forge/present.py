@@ -65,13 +65,24 @@ PRESETS = {
         stage=dict(sea=dict(size=1600.0, swell=0.35, water=(0.05, 0.3, 0.34), density=0.014, depth=320.0), fog=0.004,
                    hdri_strength=0.02, tint=(0.35, 0.45, 0.6)),
         lights=[('moon', 'SUN', (-40, 60, 120), (0, 0, 0), 0.35, (0.62, 0.7, 0.9), 2.0),
-                ('glow_under', 'AREA', (-14, 0, -6), (-14, 0, 10), 60000, (0.25, 1.0, 0.85), 30.0),
+                ('glow_under', 'AREA', (-26, -5, -36), (-20, -5, 0), 90000, (0.25, 1.0, 0.85), 50.0, {'hidden': True}),
+                ('glow_deep', 'AREA', (-55, 4, -70), (-40, 0, 0), 220000, (0.25, 1.0, 0.85), 60.0, {'hidden': True}),
                 ('rim', 'AREA', (-60, -40, 50), (0, 0, 22), 120000, (0.55, 0.7, 1.0), 25.0),
                 ('fill', 'AREA', (70, -30, 15), (2, 0, 24), 25000, (0.4, 0.6, 0.8), 20.0)],
-        shots=[('', (95.0, -42.0, 7.0), (-6.0, 0.0, 16.0), 32), ('_Face', (38.0, -18.0, 22.0), (4.0, 0.0, 25.0), 60),
-               ('_Scars', (12.0, 48.0, 9.0), (-12.0, 4.0, 14.0), 45)],
+        shots=[('', (74.0, -70.0, 8.0), (-6.0, -3.0, 13.0), 32), ('_Face', (38.0, -22.0, 4.0), (15.5, -1.5, 13.5), 50),
+               ('_Scars', (0.0, 50.0, 7.0), (-14.0, 0.0, 11.0), 40)],
         exposure=0.6, file='Havfrue_Modor'),
 }
+
+
+def place_lights(pre):
+    """The preset's lights. A light given an eighth item {'hidden': True} lights the scene without being seen as itself, by the
+    camera or through the sea's surface (her glow under the water is a glow, not a lamp)."""
+    for args in pre['lights']:
+        ob = F.light(*args[:7])
+        if len(args) > 7 and args[7].get('hidden'):
+            ob.visible_camera = False
+            ob.visible_transmission = False
 
 
 def run(name, opt, load=False):
@@ -82,8 +93,7 @@ def run(name, opt, load=False):
         path = os.path.join(base, 'SM_Boss_' + name + '.gltf')
         bpy.ops.import_scene.gltf(filepath=path if os.path.exists(path) else base + '.glb')
     F.stage(**pre['stage'])
-    for args in pre['lights']:
-        F.light(*args)
+    place_lights(pre)
     quick = opt['quick']
     for suffix, eye, target, lens in pre['shots'][:1 if quick else None]:
         out = os.path.join(opt['shots'], pre['file'] + suffix + '.png')
@@ -94,5 +104,8 @@ def run(name, opt, load=False):
 
 if __name__ == '__main__':
     a = sys.argv[sys.argv.index('--') + 1:]
-    run(a[0], F.args(), load=True)
+    opt = F.args()
+    if '--only' in a:                            # re-shoot some of a preset's views: --only _Back,_Mask
+        opt['only'] = a[a.index('--only') + 1].split(',')
+    run(a[0], opt, load=True)
     F.done()
