@@ -20,6 +20,7 @@ FABRICS = {
     'silk': dict(weight=0.09, stretch=2000, shear=8, bend=0.16e-5, friction=0.18, thick=0.0003),
     'wool': dict(weight=0.40, stretch=2500, shear=60, bend=5.0e-5, friction=0.45, thick=0.0018),
     'canvas': dict(weight=0.42, stretch=5000, shear=90, bend=7.0e-5, friction=0.45, thick=0.0012),
+    'sole leather': dict(weight=1.10, stretch=9000, shear=2500, bend=6.0e-3, friction=0.6, thick=0.0024),   # boot shafts stand by themselves
     'leather': dict(weight=0.80, stretch=6000, shear=900, bend=30.0e-5, friction=0.5, thick=0.0020),
 }
 

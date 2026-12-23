@@ -249,6 +249,7 @@ class Fit:
         faces = [tuple(i for i, _ in B.faces[k]) for k in B.groups['body']]
         used, tri = np.unique(K.triangulate(faces), return_inverse=True)
         self.field = C.Field(body.v[used], tri.reshape(-1, 3), h)
+        self.true = self.field.copy()                                              # the same with the real folds: strips lie on them, light is measured in them
         self.zs = np.linspace(body.hip_z - 0.10, body.neck_z + 0.02, 60)
         E, _, _ = g.edges()
         on = (g.a['arms'] < 0.45)
@@ -275,6 +276,7 @@ class Fit:
         self.neck = body.head[B.index['neck01']]
         g.a['cut'] = self._cut_pose(g)
         self.guide.a['cover'] = np.zeros(len(g.v))
+        self.skin_field = self.field.copy()
 
     def _cut_pose(self, g, lift=26.0, straight=0.85):
         """The guide with the arms further up and the elbows nearly straight. Clothes are cut for that: brought back to the rest pose, there is cloth to
@@ -317,36 +319,36 @@ class Fit:
         s = np.interp(self.ts, self.ts[ok], out[ok])
         return np.convolve(np.pad(s, 2, mode='edge'), np.ones(5) / 5, 'valid')
 
-    def worn(self, x, tri, reach=0.075):
-        """After a garment is done: how far out from the guide the outermost cloth lies now."""
+    def worn(self, x, tri, arms, thick, reach=0.05, press=0.009):
+        """After a garment is done: how far out from the guide the outermost cloth lies now. arms: arm share per cloth vertex, so that a sleeve hanging
+        beside the trunk does not count as cloth on the trunk. press: an outer layer flattens the folds below it to this much (tuck() makes it true)."""
         from mathutils import Vector
         from mathutils.bvhtree import BVHTree
         t = BVHTree.FromPolygons(x.tolist(), tri.tolist())
+        part = arms[tri].mean(1)
         g = self.guide
         n = g.normals()
-        out = g.a['cover'].copy()
+        out = np.zeros(len(g.v))
         for i in range(len(g.v)):
             o, d, far = Vector(g.v[i] - n[i] * 0.004), Vector(n[i]), 0.0
             for _ in range(6):
-                hit, nn, _, dist = t.ray_cast(o, d, reach - far)
+                hit, nn, k, dist = t.ray_cast(o, d, reach - far)
                 if hit is None:
                     break
                 far += dist + 1e-4
-                if nn.dot(d) > 0.15:
+                if nn.dot(d) > 0.15 and abs(part[k] - g.a['arms'][i]) < 0.6:
                     out[i] = max(out[i], far - 0.004)
                 o = hit + d * 1e-4
+        old = g.a['cover']
+        out = np.where(out > 0, np.clip(out, old + thick, old + press), 0.0)
         E, _, _ = g.edges()
-        for k in range(5):
-            m = out.copy()
-            if k < 2:
-                np.maximum.at(m, E[:, 0], out[E[:, 1]])
-                np.maximum.at(m, E[:, 1], out[E[:, 0]])
-            else:
-                s, c = np.zeros(len(out)), np.zeros(len(out))
-                np.add.at(s, E[:, 0], out[E[:, 1]]); np.add.at(s, E[:, 1], out[E[:, 0]])
-                np.add.at(c, E.ravel(), 1.0)
-                m = np.maximum(out * 0.98, 0.5 * out + 0.5 * s / np.maximum(c, 1))
-            out = m
+        for _ in range(3):                                                    # smooth over covered neighbours only: the edge of a garment stays put
+            s, c = np.zeros(len(out)), np.zeros(len(out))
+            for i, j in ((0, 1), (1, 0)):
+                np.add.at(s, E[:, i], out[E[:, j]])
+                np.add.at(c, E[:, i], out[E[:, j]] > 0)
+            out = np.where((out > 0) & (c > 0), 0.5 * out + 0.5 * s / np.maximum(c, 1), out)
+        out = np.maximum(out, old)
         g.a['cover'] = out
         on = np.array([min(out[list(f)]) > 5e-4 for f in g.faces])
         if on.any():
@@ -371,19 +373,67 @@ class Fit:
 
 # ------------------------------------------------------------------ a garment
 
+def sew(parent, flag, rows, name, edge=None, flip=False, tied=True):
+    """A strip sewn to the borders marked flag of a draped garment. rows(P, N, away, T, base) -> list of position arrays outward from the border:
+    P the border as it hangs now, N its outward normal, away: off the garment along the cloth, T along the border, base: vertex indices in the
+    parent's piece. The first row is the border itself and stays tied to it on every level. flip: the cloth folds back, its inside is what is seen."""
+    p = parent.p
+    n0 = len(p.v)
+    x = parent.x[:n0]
+    nrm = C.vertex_normals(parent.x, parent.tri)[:n0]
+    E, _, _ = p.edges()
+    V, faces, base_all, tie, step, off = [], [], [], [], [], 0
+    for c in p.rim(flag):
+        closed = c[0] == c[-1]
+        base = np.array(c[:-1] if closed else c)
+        m = len(base)
+        if m < 3:
+            continue
+        P, N = x[base], nrm[base]
+        T = np.roll(P, -1, 0) - np.roll(P, 1, 0)
+        if not closed:
+            T[0], T[-1] = P[1] - P[0], P[-1] - P[-2]
+        T = unit(T)
+        away = np.cross(T, N)                                                 # faces run counter-clockwise: off the garment is to the right of its border
+        R = ([P] if tied else []) + list(rows(P, N, unit(away), T, base))
+        for r, Q in enumerate(R):
+            V.append(Q)
+            base_all.append(base)
+            tie.append(base if r == 0 and tied else np.full(m, -1))
+            step.append(np.full(m, r / (len(R) - 1)))
+            if r:
+                for i in range(m if closed else m - 1):
+                    j = (i + 1) % m
+                    faces.append((off + (r - 1) * m + j, off + (r - 1) * m + i, off + r * m + i, off + r * m + j))
+        off += len(R) * m
+    base = np.concatenate(base_all)
+    if flip:
+        faces = [f[::-1] for f in faces]
+    q = Piece(np.concatenate(V), faces, {k: a[base].copy() for k, a in p.a.items()})
+    q.a['strip'], q.a['tie'] = np.concatenate(step), np.concatenate(tie).astype(float)
+    q.a['cut'] = q.v.copy()
+    q.a['cover'] = np.zeros(len(q.v))
+    q.a.pop('lift', None)
+    q.flags = {'seam_' + name: (q.a['tie'] >= 0) * 1.0, (edge or name + '_edge'): (q.a['strip'] > 0.999) * 1.0}
+    return q
+
+
 class Garment:
     """A piece on its way to become cloth. ease(piece) -> (around, along): factors on the guide's own widths and lengths per vertex.
     pins: per vertex 0/1 (held where the band lies); cinch: per vertex largest distance to what is under it (inf: free)."""
 
-    def __init__(self, fit, piece, fabric, name):
-        self.fit, self.p, self.fabric, self.name = fit, piece, fabric, name
+    def __init__(self, fit, piece, fabric, name, parent=None):
+        self.fit, self.p, self.fabric, self.name, self.parent = fit, piece, fabric, name, parent
         n = len(piece.v)
         self.around, self.along = np.ones(n), np.ones(n)
         self.pin, self.cinch = np.zeros(n), np.full(n, np.inf)
-        self.stiff, self.shape = np.ones(n), np.zeros(n)
+        self.stiff, self.shape, self.fixed = np.ones(n), np.zeros(n), np.zeros(n, bool)
         self.start = piece.v + piece.a['out'] * (piece.a['cover'][:, None] + 0.002)
         self.levels = None
-        self.creased, self.seed, self.field = 1.0, 1, None
+        self.creased, self.seed, self.field, self.plan = 1.0, 1, None, None
+        self.smooth_after = 0
+        if parent is not None:                                                     # a strip: starts where it is sewn on, lies on the real folds
+            self.start, self.field = piece.v.copy(), fit.true
 
     # -------------------------------------------------- the directions of the threads
     def axis(self, p=None):
@@ -433,7 +483,7 @@ class Garment:
             q, t, s, u, U, _ = K.catmull(q, t, nv, nt)
             S, T = (s @ S).tocsr(), (u @ T).tocsr()
             nv, nt = S.shape[0], T.shape[0]
-            self.levels.append(dict(q=q, t=t, S=S, T=T, up=s, U=U, old=old))
+            self.levels.append(dict(q=q, t=t, S=S, T=T, up=s, uvs=u, U=U, old=old))
         return self
 
     def unwrap(self):
@@ -524,6 +574,20 @@ class Garment:
             self.uv[m] = q - q.min(0)
 
     # -------------------------------------------------- dropping it
+    def ties(self, level):
+        """Which vertices of a level are sewn to which vertex of the parent's same level (-1: free)."""
+        t = np.round(self.p.a['tie']).astype(int)
+        for k in range(level):
+            U, V = self.levels[k]['U'], self.parent.levels[k]
+            n = V['old'] + len(V['U'])
+            key = V['U'][:, 0].astype(np.int64) * n + V['U'][:, 1]
+            a, b = t[U[:, 0]], t[U[:, 1]]
+            q = np.minimum(a, b).astype(np.int64) * n + np.maximum(a, b)
+            i = np.clip(np.searchsorted(key, q), 0, len(key) - 1)
+            e = np.where((a >= 0) & (b >= 0) & (key[i] == q), V['old'] + i, -1)
+            t = np.concatenate([t, e, np.full(self.levels[k]['S'].shape[0] - len(t) - len(e), -1)])
+        return t
+
     def drape(self, plan, log=True):
         """plan: [(level 1..3, [stage dicts for Sheet.run])]. Rest lengths of every level come from the piece and its ease."""
         fit, p = self.fit, self.p
@@ -580,6 +644,8 @@ class Garment:
             if fr is not None:
                 s.near = s.near + S @ fr
             pin = (S @ self.pin) > 0.5
+            held = (S @ self.fixed.astype(float)) > 0.75
+            tie = self.ties(level) if self.parent is not None else None
             free = np.isinf(self.cinch)
             c = S @ np.where(free, 0.0, 1.0)
             far = S @ np.where(free, 0.0, self.cinch) / np.maximum(c, 1e-9)
@@ -589,8 +655,14 @@ class Garment:
             for size, amp in ((0.055, 0.0045), (0.022, 0.0018)):
                 s.x = s.x + nz * ((jit.fbm(q3, np.full(3, 1 / size, np.float32), 3, 0.5, 7 * level + int(size * 1000)) - 0.5) * 2 * amp / level)[:, None]
             s.x = self.settle(s.x, s.near, pin, s.near + 0.0003)
+            if tie is not None:
+                s.x[tie >= 0] = self.parent.x[tie[tie >= 0]]
+                pin = pin | (tie >= 0)
+                if level == max(l for l, _ in plan):
+                    self.tied = tie
+            s.x[held] = (S @ self.start)[held]
             s.target = s.x.copy()
-            s.w[pin] = 0.0
+            s.w[pin | held] = 0.0
             heavy = s.f['weight'] / 0.16
             for stage in stages:
                 s.run(self.field or fit.field, **scaled(stage, heavy))
@@ -605,8 +677,52 @@ class Garment:
                     print(f'    {bad.mean() * 100:.1f}% of the threads carry more than 15%: around', np.round(np.median(m, 0), 2), 'pinned', round(float(pin[e[bad]].any(1).mean()), 2))
                 print(f'  {self.name} level {level}: {len(x)} vertices, thread strain p1/p50/p99 {np.round(np.percentile(th, [1, 50, 99]), 3)}, under the surface {(dist < 0).mean() * 100:.2f}%')
         self.x, self.q, self.level = x, L['q'], level
+        if self.parent is None and plan[-1][1]:
+            self.iron(pin | held)
+        if self.smooth_after:
+            A, keep = _neighbours(self), (tie >= 0) if tie is not None else pin
+            for _ in range(self.smooth_after):
+                y = 0.5 * self.x + 0.5 * (A @ self.x)
+                self.x = np.where(keep[:, None], self.x, y)
         self.tri = np.concatenate([L['q'][:, [0, 1, 2]], L['q'][:, [0, 2, 3]]])
         return self
+
+    def iron(self, fixed, limit=78.0, rounds=5):
+        """Folds the game's mesh cannot show (sharper than limit degrees from one of its faces to the next) are smoothed out where they are, nowhere else."""
+        L = self.levels[0]
+        q, n1 = L['q'], L['S'].shape[0]
+        e = np.stack([q, np.roll(q, -1, 1)], 2).reshape(-1, 2)
+        face = np.repeat(np.arange(len(q)), 4)
+        s = np.sort(e, 1)
+        o = np.lexsort((s[:, 1], s[:, 0]))
+        s, face = s[o], face[o]
+        i = np.nonzero((s[1:] == s[:-1]).all(1))[0]
+        pair, ends = np.stack([face[i], face[i + 1]], 1), s[i]
+        A = _neighbours(self, border=True)
+        first = 0
+        for r in range(rounds):
+            x1 = self.x[:n1]
+            n = unit(np.cross(x1[q[:, 2]] - x1[q[:, 0]], x1[q[:, 3]] - x1[q[:, 1]]))
+            bad = (n[pair[:, 0]] * n[pair[:, 1]]).sum(1) < math.cos(math.radians(limit))
+            first = first or int(bad.sum())
+            if not bad.any():
+                break
+            m = np.zeros(n1)
+            m[ends[bad].ravel()] = 1
+            for _ in range(2):
+                w = m.copy()
+                np.maximum.at(w, s[:, 0], m[s[:, 1]] * 0.8)
+                np.maximum.at(w, s[:, 1], m[s[:, 0]] * 0.8)
+                m = w
+            for k in range(1, self.level):
+                m = self.levels[k]['up'] @ m
+            m = (m * ~fixed)[:, None]
+            for _ in range(70):
+                self.x = self.x + (A @ self.x - self.x) * m * 0.6
+        d, g = (self.field or self.fit.field).at(self.x)
+        self.x = self.x + g * np.clip(self.sheet.near - d, 0, 0.01)[:, None]
+        if first:
+            print(f'  {self.name}: ironed {first} sharp folds, {int(bad.sum())} left')
 
     def settle(self, x, near, pin, at):
         """Everything outside what is under it; pinned bands exactly on it."""
@@ -620,7 +736,11 @@ class Garment:
 
     def wear(self):
         """Add the finished cloth to what is worn: the next layer lies on a smooth envelope of it, never caught in its folds."""
-        self.fit.worn(self.x, self.tri)
+        thick = C.FABRICS[self.fabric]['thick']
+        S = self.levels[self.level - 1]['S']
+        if self.parent is None:
+            self.fit.worn(self.x, self.tri, S @ self.p.a['arms'], thick)
+        self.fit.true.add(self.x, self.tri, thick * 0.5 + 0.0003)
         return self
 
 
@@ -693,7 +813,7 @@ class Lines:
 
 
 # how sharply a fabric keeps the creases of being worn (radians)
-CREASED = {'linen': 0.40, 'cotton': 0.28, 'silk': 0.10, 'wool': 0.06, 'canvas': 0.15, 'leather': 0.08}
+CREASED = {'linen': 0.40, 'cotton': 0.28, 'silk': 0.10, 'wool': 0.12, 'canvas': 0.30, 'leather': 0.08, 'sole leather': 0.03}
 INFLATE = dict(seconds=0.5, pressure=lambda s: 9 * (1 - s) ** 0.5, gravity=0.3, drag=5.0)             # Pa; linen weighs 1.6 of them
 FALL = dict(seconds=0.8, drag=3.0)
 SET = dict(seconds=0.45, drag=6.0)
@@ -731,59 +851,72 @@ def vest_zone(p, L, vee=0.13, half=0.066):
     return np.minimum.reduce([L.armhole(p, 0.030, 0.030), L.neck(p, 0.010, 0.030), L.vee(p, vee, half, 1.0)])
 
 
-def collar(p, L, fit, stand=0.028, fall=0.052, points=1.35, spread=0.0, label=8):
-    """A turned-down collar on the neckline: it stands, folds over and falls on the shoulders; longer towards the points in front."""
-    b = fit.b
-    c = max(p.rim('neck'), key=len)
-    base = np.array(c[:-1] if c[0] == c[-1] else c)
-    P = p.v[base]
-    up = unit(np.array([0.20, 0.0, 1.0]))
-    ax = fit.neck + (P[:, 2:3] - fit.neck[2]) * up
-    o = P - ax
-    o[:, 2] = 0
-    o = unit(o)
-    s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))])
-    s = np.abs(s / s[-1] * 2 - 1)[:, None]                                         # 0 at the nape, 1 at the points
-    w = fall * (1 + (points - 1) * s ** 3)
-    h = stand * (1 - 0.35 * s ** 2)
-    fwd = np.array([1.0, 0, 0]) * (0.30 * s ** 2)
-    prof = [(0.45, 0.0, 0.0), (0.92, 0.0015, 0.0), (1.10, 0.0045, 0.0), (0.98, 0.009, 0.0), (None, None, 0.25), (None, None, 0.5), (None, None, 0.75), (None, None, 1.0)]
-    rows, lift = [], []
-    top = P + up * h * 0.98 + o * 0.009
-    down = unit(o * 0.75 + np.array([0, 0, -1.0]) * 0.85 + fwd)
-    for (u, d, q), z in zip(prof, (0.0, 0.0005, 0.002, 0.003, 0.0035, 0.004, 0.004, 0.004)):
-        rows.append(P + up * h * u + o * d if u is not None else top + down * w * q)
-        lift.append(z)
-    p.strip(c, rows, 'seam_collar', label, lift)
-    return p
+def collar(shirt, stand=0.028, fall=0.050, points=1.35, fabric=None):
+    """A turned-down collar on the neckline: it stands, folds over and falls on whatever is worn by then; longer towards the points in front."""
+    fit = shirt.fit
+
+    def rows(P, N, away, T, base):
+        up = unit(np.array([0.20, 0.0, 1.0]))
+        o = P - (fit.neck + (P[:, 2:3] - fit.neck[2]) * up)
+        o[:, 2] = 0
+        o = unit(o)
+        s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))])
+        s = np.abs(s / s[-1] * 2 - 1)[:, None]                                     # 0 at the nape, 1 at the points
+        w = fall * (1 + (points - 1) * s ** 3)
+        h = stand * (1 - 0.35 * s ** 2)
+        top = P + up * h + o * 0.0085
+        down = unit(o * 0.80 + np.array([0, 0, -1.0]) * 0.80 + np.array([1.0, 0, 0]) * 0.30 * s ** 2)
+        out = [P + up * h * u + o * d for u, d in ((0.45, 0.0005), (0.90, 0.0015), (1.10, 0.0045))]
+        return out + [top + down * w * q for q in (0.03, 0.27, 0.52, 0.76, 1.0)]
+    p = sew(shirt, 'neck', rows, 'collar', flip=True)
+    p.label[:] = 0
+    g = Garment(fit, p, fabric or shirt.fabric, 'collar', shirt)
+    g.stiff[:], g.shape[:], g.creased = 40.0, 0.9, 0.2
+    g.fixed = p.a['strip'] < 0.45                                              # the stand is sewn double and holds itself up
+    return g
 
 
-def roll(p, L, fit, flag='cuff', width=0.045, turns=2, label=9):
-    """Sleeves turned up at the ends: the cloth runs back over itself, layer on layer."""
-    b = fit.b
-    for c in p.rim(flag):
-        base = np.array(c[:-1] if c[0] == c[-1] else c)
-        P, N = p.v[base], p.a['out'][base]
-        k = 0 if P[:, 1].mean() > 0 else 1
-        t = p.a['arm'][base].mean()
-        J = [b.shoulder[k], b.elbow[k], b.wrist[k]]
-        i = min(int(t), 1)
-        ax = unit(J[i + 1] - J[i])
-        o = P - P.mean(0)
-        o = unit(o - (o @ ax)[:, None] * ax)
-        rows, lift = [], []
-        for n in range(turns):
-            d = 0.0022 + 0.0032 * n
-            w = width * (1 - 0.10 * n)
-            seq = [(d + 0.0015, 0.003), (d + 0.002, 0.33 * w), (d + 0.002, 0.68 * w), (d + 0.002, w)] if n % 2 == 0 else [(d + 0.0015, w + 0.002), (d + 0.002, 0.66 * w), (d + 0.002, 0.33 * w), (d + 0.002, 0.004)]
-            for q, back in seq:
-                rows.append(P + o * q - ax * back)
-                lift.append(d)
-        p.strip(c, rows, 'seam_roll', label + (k * 1), lift)
-    return p
+def roll(shirt, width=0.044, flag='cuff', layers=0.0045):
+    """Sleeves turned up at the ends: the cloth runs back over itself in a soft, uneven band."""
+    rng = np.random.default_rng(3)
+    x = shirt.x
+
+    def rows(P, N, away, T, base):
+        c, ax = P.mean(0), unit(away.mean(0))
+        e1 = unit(np.cross(ax, [0.0, 0.0, 1.0]))
+        e2 = np.cross(ax, e1)
+        polar = lambda q: (np.arctan2((q - c) @ e2, (q - c) @ e1), np.hypot((q - c) @ e2, (q - c) @ e1), (q - c) @ ax)
+        ang, r, h = polar(P)
+        near = lambda t, s: np.exp(-0.5 * (np.angle(np.exp(1j * (ang[:, None] - t[None]))) / s) ** 2)
+        k = near(ang, 0.30)
+        r0, h0 = (k @ r) / k.sum(1), (k @ h) / k.sum(1)
+        cloth = x[np.linalg.norm(x - c, axis=1) < 0.16]
+        t, rr, hh = polar(cloth)
+        ph = rng.uniform(0, 6, 4)
+        w = width * (1 + 0.10 * np.sin(ang + ph[0]) + 0.05 * np.sin(2 * ang + ph[1]))
+        o = np.cos(ang)[:, None] * e1 + np.sin(ang)[:, None] * e2
+        ri = np.maximum((near(ang, 0.30) @ r) / near(ang, 0.30).sum(1) - 0.0012, 0)
+        out = [c + o * ri[:, None] + ax * (h0 - 0.016)[:, None], c + o * ri[:, None] + ax * (h0 + 0.0015)[:, None],
+               c + o * (r0 + layers * 0.6)[:, None] + ax * (h0 + 0.0048)[:, None], c + o * (r0 + layers * 1.25)[:, None] + ax * (h0 - 0.0010)[:, None]]
+        for q in (0.3, 0.55, 0.8, 1.0):
+            g = h0 - w * q
+            m = np.abs(hh[None] - g[:, None]) < 0.008
+            k = near(t, 0.16) * m
+            u = (k @ rr) / np.maximum(k.sum(1), 1e-6)                             # the sleeve under it, evened out and pressed
+            d = np.clip(np.where(k.sum(1) > 1e-3, u, r0) + layers * 0.6, r0 + layers, r0 + layers + 0.004 + 0.013 * q)
+            k = near(ang, 0.22)
+            d = (k @ d) / k.sum(1) + 0.0009 * np.sin(5 * ang + 9 * q + ph[2]) + 0.0006 * np.sin(8 * ang - 14 * q + ph[3])
+            out.append(c + o * d[:, None] + ax * g[:, None])
+        return out
+    p = sew(shirt, flag, rows, 'roll', flip=True, tied=False)
+    p.label[:] = (p.v[:, 1][[f[0] for f in p.faces]] < 0) * 1
+    g = Garment(shirt.fit, p, shirt.fabric, 'roll', shirt)
+    g.fixed[:] = True
+    g.plan = [(1, []), (2, []), (3, [])]                                       # it lies on the sleeve as that lies: nothing to simulate
+    return g
 
 
-def shirt(fit, sleeve=1.9, neck=0.05, fabric='linen', loose=1.0, waist=0.28, over=None, collared=True, top=3):
+def shirt(fit, sleeve=1.9, neck=0.05, fabric='linen', loose=1.0, waist=0.28, over=None, top=3):
     """A pulled-over shirt, wide in body and sleeve, tucked in at the waist. sleeve < 1.8: rolled up to there. neck: depth of the open slit (m)."""
     b, L = fit.b, Lines(fit)
     p = fit.piece()
@@ -795,10 +928,6 @@ def shirt(fit, sleeve=1.9, neck=0.05, fabric='linen', loose=1.0, waist=0.28, ove
         p.cut(L.vee(p, neck, 0.012 + 0.32 * neck, 0.8), 'slit')
     p.cut(L.armhole(p, 0.012, 0.004), 'seam_arm', both=True)
     side_seams(p, L, fit)
-    if collared:
-        collar(p, L, fit)
-    if sleeve < 1.8:
-        roll(p, L, fit)
     g = Garment(fit, p, fabric, 'shirt')
     a = p.a
     st = a.get('strip', np.zeros(len(p.v))) > 0
@@ -814,22 +943,27 @@ def shirt(fit, sleeve=1.9, neck=0.05, fabric='linen', loose=1.0, waist=0.28, ove
     u = float(fit.girth('arm', 0.5))
     e = min(sleeve, 1.95)
     cuff = float(fit.girth('arm', e))
-    g.widths('arm', [0.0, 0.35, 1.0, e - 0.25, e], np.array([u + 0.13, u + 0.12, u + 0.10, cuff + 0.12, cuff + 0.06]) + (loose - 1) * 0.1, arm)
-    g.along = 1 + 0.055 * arm * ~st + 0.05 * (1 - arm) * F.smoothstep(fit.chest_z, zw, z) * ~st
+    g.widths('arm', [0.0, 0.35, 1.0, e - 0.25, e], np.array([u + 0.13, u + 0.12, u + 0.10, cuff + 0.11, cuff + (0.05 if sleeve > 1.8 else 0.022)]) + (loose - 1) * 0.1, arm)
+    g.along = 1 + (0.055 if sleeve > 1.8 else 0.015) * arm * ~st + 0.05 * (1 - arm) * F.smoothstep(fit.chest_z, zw, z) * ~st
     hem = (p.flags['hem'] > 0.99) | ((z < zw + 0.004) & (a['arms'] < 0.5))
     g.pin[hem] = 1
     g.pin[(p.flags['neck'] > 0.99) & ~st] = 1
-    if over is not None:
-        under(g, np.where(st, -1.0, over(p, L)))
+    if over is not None:                                                          # below a waistcoat there is no room for folds, so none are cut
+        zone = np.where(st, -1.0, over(p, L))
+        under(g, zone)
+        k = F.smoothstep(-0.035, 0.010, zone) * (1 - arm)
+        g.around = g.around * (1 - k) + np.minimum(g.around, 1.035) * k
+        g.along = g.along * (1 - k) + 1.0 * k
     g.stiff[neckish] = 9.0
     g.shape[neckish] = 0.9
     if sleeve > 1.8:
         band = a['arm'] > sleeve - 0.16
         g.cinch[band & (a['arms'] > 0.5)] = 0.004
         g.stiff[band & (a['arms'] > 0.5)] = 4.0
-    else:
-        r = st & (a['arms'] > 0.5)
-        g.shape[r], g.stiff[r] = 0.6, 2.0
+    else:                                                                        # rolled up: the roll grips the forearm, the sleeve bags above it
+        p.a['lift'] = np.zeros(len(p.v))
+        p.a['lift'][p.flags['cuff'] > 0.99] = 0.0025
+        g.pin[p.flags['cuff'] > 0.99] = 1
     return g
 
 
@@ -857,14 +991,16 @@ def vest(fit, fabric='wool', vee=0.13, hem=0.14, fit_ease=1.0, belt=None, top=3)
     up = np.clip(p.normals()[:, 2], 0, 1)
     zb = fit.z(0.25)
     g.widths('torso', [zh - 0.05, zh, zb, zb + 0.05, fit.chest_z, fit.chest_z + 0.12, b.neck_z],
-             np.array([fit.girth('torso', zh - 0.05) + 0.05, fit.girth('torso', zh) + 0.05, fit.girth('torso', zb) + 0.045, fit.girth('torso', zb + 0.05) + 0.06, fit.chest + 0.065, fit.girth('torso', fit.chest_z + 0.12) + 0.05,
+             np.array([fit.girth('torso', zh - 0.05) + 0.070, fit.girth('torso', zh) + 0.070, fit.girth('torso', zb) + 0.070, fit.girth('torso', zb + 0.05) + 0.080, fit.chest + 0.085, fit.girth('torso', fit.chest_z + 0.12) + 0.05,
                        fit.girth('torso', b.neck_z)]) * fit_ease, 1 - 0.8 * F.smoothstep(0.35, 0.8, up))
     g.along = 1 + 0.012 * F.smoothstep(fit.chest_z, zb, z)
     g.shape[:] = 0.5
     edge = np.maximum.reduce([p.flags[k] for k in ('armhole', 'hem', 'neck', 'vee', 'point')])
-    g.stiff = 1 + 5 * edge
+    g.stiff = 1 + 2 * edge
+    g.cinch[p.flags['armhole'] > 0.99] = 0.0045
+    g.cinch[(p.flags['vee'] > 0.99) | (p.flags['neck'] > 0.99)] = 0.006
     if belt is not None:
-        g.cinch[np.abs(z - fit.z(belt)) < 0.022] = 0.0032
+        g.cinch = np.minimum(g.cinch, np.where(np.abs(z - fit.z(belt)) < 0.075, 0.0032 + 0.35 * np.clip(np.abs(z - fit.z(belt)) - 0.030, 0, 1), np.inf))
     return g
 
 
@@ -889,14 +1025,15 @@ def trousers(fit, end=1.9, fabric='canvas', waist=0.3, loose=1.0, tucked=None, b
     g.widths('torso', [hip - 0.12, hip - 0.04, hip + 0.03, zt - 0.05, zt - 0.03, zt], np.array([G(hip - 0.1) + 0.09, G(hip - 0.04) + 0.09, G(hip + 0.03) + 0.085, G(zt - 0.05) + 0.06, G(zt - 0.03) + 0.045, G(zt) + 0.03]) + (loose - 1) * 0.1, 1 - leg)
     H_ = lambda q: float(fit.girth('leg', q))
     g.widths('leg', [0.0, 0.3, 0.7, 1.0, 1.3, 1.6, 1.9, 2.1], np.array([H_(0.25) + 0.08, H_(0.3) + 0.085, H_(0.7) + 0.09, H_(1.0) + 0.105, H_(1.3) + 0.085, H_(1.6) + 0.085, H_(1.9) + 0.115, H_(1.9) + 0.115]) + (loose - 1) * 0.12, leg)
-    g.along = 1 + 0.045 * leg + 0.02 * (1 - leg)
+    g.along = 1 + 0.075 * leg + 0.035 * (1 - leg)
     band = (z > zt - 0.034) & (a['legs'] < 0.9)
     g.pin[band] = 1
     g.stiff[band] = 3.0
     if below is not None:                                                         # a waistcoat or coat hangs over the top
         under(g, z - below, 0.005)
     if tucked is not None:
-        g.cinch[(a['leg'] > tucked + 0.06) & (a['legs'] > 0.5)] = 0.0045
+        t = a['leg'] - tucked                                                     # drawn in towards the top of the boot, tight inside it
+        g.cinch = np.where((t > -0.22) & (a['legs'] > 0.5), 0.0045 + 0.20 * np.clip(-0.03 - t, 0, 1), g.cinch)
         g.along = g.along + 0.05 * leg * F.smoothstep(0.75, 1.15, a['leg'])
     elif end < 1.4:                                                                # breeches: gathered into a band below the knee
         k = (a['leg'] > end - 0.10) & (a['legs'] > 0.5)
@@ -906,6 +1043,30 @@ def trousers(fit, end=1.9, fabric='canvas', waist=0.3, loose=1.0, tucked=None, b
 
 
 PLAN = [(1, [INFLATE, dict(FALL, sway=14.0)]), (2, [scaled(INFLATE, 0.35), dict(FALL, sway=9.0, self_r=0.0045)]), (3, [dict(seconds=0.5, drag=3.0, self_r=0.0028), SET])]
+
+
+def belt(fit, at=0.25, height=0.045, fabric='leather', slack=0.0):
+    """A band around the waist, over everything worn so far. at: torso fraction."""
+    p = fit.piece()
+    z = fit.z(at)
+    p.cut(np.where(p.a['arms'] > 0.3, -1.0, p.v[:, 2] - (z - height / 2)), 'hem')
+    p.cut(z + height / 2 - p.v[:, 2], 'top')
+    p.cut(np.where(p.v[:, 0] < 0, p.v[:, 1], 1.0), 'seam_back', both=True)
+    p.label[:] = 0
+    ang = np.arctan2(p.v[:, 1], p.v[:, 0] - p.v[:, 0].mean())
+    r = np.linalg.norm(p.v[:, :2] - [p.v[:, 0].mean(), 0], axis=1) + p.a['cover'] + 0.0022
+    k = np.exp(-0.5 * ((np.angle(np.exp(1j * (ang[:, None] - ang[None]))) / 0.16) ** 2))
+    r1 = (k * r).sum(1) / k.sum(1)
+    k = np.exp(-0.5 * ((np.angle(np.exp(1j * (ang[:, None] - ang[None]))) / 0.10) ** 2))
+    r1 = r1 + np.maximum((k * np.maximum(r - r1, 0)).max(1), 0)                    # nowhere inside what it lies on
+    c = p.v[:, 0].mean()
+    p.v = np.stack([c + r1 * np.cos(ang), r1 * np.sin(ang), p.v[:, 2]], 1)
+    p.a['cut'], p.a['cover'] = p.v.copy(), np.zeros(len(p.v))
+    g = Garment(fit, p, fabric, 'belt')
+    g.start = p.v.copy()
+    g.shape[:], g.stiff[:], g.cinch[:] = 0.95, 12.0, 0.004
+    g.at_z, g.plan = z, [(3, [])]
+    return g
 
 
 # ------------------------------------------------------------------ footwear
@@ -944,7 +1105,7 @@ class Foot:
         return q
 
 
-def boots(fit, high=1.35, fabric='leather', loose=1.0, toe=0.012, top=3):
+def boots(fit, high=1.35, fabric='sole leather', loose=1.0, toe=0.012, top=3):
     """Boots or shoes: from a shoe below the ankle (high > 1.9) to a shaft to the knee. The sole is built by sole()."""
     b = fit.b
     foot = Foot(fit)
@@ -985,17 +1146,17 @@ def boots(fit, high=1.35, fabric='leather', loose=1.0, toe=0.012, top=3):
     g.along = 1 + 0.07 * F.smoothstep(1.55, 1.8, a['leg']) * F.smoothstep(2.3, 2.02, a['leg']) * (1 - 0.6 * low)
     s = foot.along(p.v)
     g.stiff = 1 + 5 * F.smoothstep(0.62, 0.80, s) * low + 5 * F.smoothstep(0.30, 0.15, s) * low + 1.5 * (p.flags['top'] > 0.99)
-    g.shape = 0.45 * shaft + 0.95 * low
+    g.shape = 0.75 * shaft + 0.95 * low
+    g.cinch[(shaft > 0.9)] = 0.026
     q = p.v[:, 2] < foot.top(s) + 0.004
+    g.fixed = (low > 0.6) & (q | (s > 0.62) | ((s < 0.24) & (p.v[:, 2] < 0.075)))
     g.pin[q & (low > 0.5)] = 1                                                       # the welt: held by the sole
     # the ground it is dropped on: legs with this foot
-    B = H.base()
-    faces = [tuple(i for i, _ in B.faces[i]) for i in B.groups['body']]
-    m = (b.leg_t > 0.8) & (b.region['leg'] + b.region['foot'] > 0.5)
-    faces = [f for f in faces if all(m[i] for i in f)]
-    used, t = np.unique(K.triangulate(faces), return_inverse=True)
-    y = foot.warp(b.v[used])
-    inner = y - C.vertex_normals(y, t.reshape(-1, 3)) * (0.004 * F.smoothstep(1.9, 2.1, b.leg_t[used]))[:, None]
+    G = fit.guide
+    m = (G.a['leg'] > 0.8) & (G.a['legs'] + G.a['foot'] > 0.5)
+    used, t = np.unique(K.triangulate([f for f in G.faces if all(m[i] for i in f)]), return_inverse=True)
+    y = foot.warp(G.v[used])
+    inner = y - C.vertex_normals(y, t.reshape(-1, 3)) * (0.003 * G.a['foot'][used])[:, None]
     g.field = C.Field(inner, t.reshape(-1, 3), 0.003, lo=np.r_[inner.min(0) - 0.06], hi=np.r_[inner.max(0) + 0.06])
     g.start = p.v + p.normals() * (p.a['lift'] + 0.002)[:, None]
     g.foot = foot
@@ -1012,4 +1173,67 @@ def L_back(p, b):
     return np.where(heel, p.v[:, 1] - y, np.sign(p.v[:, 1] - y + 1e-9))
 
 
-BOOT_PLAN = [(1, [scaled(INFLATE, 1.6), dict(FALL, seconds=0.5)]), (2, [scaled(INFLATE, 0.8), dict(FALL, seconds=0.5, sway=4.0)]), (3, [dict(seconds=0.35, drag=3.0), SET])]
+def tuck(garments, body_field, gap=0.0006, log=True):
+    """What lies below stays below: every garment is pressed under those put on after it (list in the order of dressing)."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    for j in range(len(garments) - 2, -1, -1):
+        g = garments[j]
+        x = g.x
+        for o in garments[j + 1:]:
+            lo, hi = o.x.min(0) - 0.02, o.x.max(0) + 0.02
+            near = np.nonzero(((x > lo) & (x < hi)).all(1))[0]
+            if not len(near):
+                continue
+            t = BVHTree.FromPolygons(o.x.tolist(), o.tri.tolist())
+            nv = C.vertex_normals(o.x, o.tri)
+            nv *= np.where((nv * body_field.at(o.x)[1]).sum(1, keepdims=True) < -0.2, -1, 1)   # cloth folded back shows its other side
+            need = gap + 0.5 * (C.FABRICS[g.fabric]['thick'] + C.FABRICS[o.fabric]['thick'])
+            move = np.zeros((len(x), 3))
+            for i in near:
+                p = Vector(x[i])
+                h, n, k, d = t.find_nearest(p, 0.022 if o.fabric not in ('leather', 'sole leather') else 0.045)
+                if h is None:
+                    continue
+                m = nv[o.tri[k]].sum(0)
+                m = m / max(np.linalg.norm(m), 1e-9)
+                e = x[i] - np.array(h)
+                s = e @ m
+                if s > -need and np.linalg.norm(e - s * m) < 0.35 * abs(s) + 0.0012:
+                    move[i] = -m * (s + need)
+            if o.parent is g:
+                move[o.tied[o.tied >= 0]] = 0
+            hit = np.abs(move).max(1) > 0
+            if not hit.any():
+                continue
+            A = _neighbours(g)
+            for _ in range(9):                                                # the dent runs out softly beside the edge
+                move = np.where(hit[:, None], move, (A @ move) * 0.96)
+            y = x + move
+            d, q = body_field.at(y)
+            y += q * np.maximum(0.0008 - d, 0)[:, None]
+            g.x = x = y
+            if log:
+                print(f'  tuck {g.name} under {o.name}: {hit.sum()} vertices, up to {np.linalg.norm(move, axis=1).max() * 1000:.1f} mm')
+
+
+def _neighbours(g, border=False):
+    """Average over the neighbours as a matrix. border: open edges listen only to their own kind, so smoothing does not shrink a garment."""
+    n = len(g.x)
+    e = np.sort(np.concatenate([g.q[:, [0, 1]], g.q[:, [1, 2]], g.q[:, [2, 3]], g.q[:, [3, 0]]]), 1)
+    if border:
+        e, c = np.unique(e, axis=0, return_counts=True)
+        on = np.zeros(n, bool)
+        on[e[c == 1].ravel()] = True
+        i, j = np.concatenate([e[:, 0], e[:, 1]]), np.concatenate([e[:, 1], e[:, 0]])
+        k = ~on[i] | np.concatenate([c == 1, c == 1])
+        i, j = i[k], j[k]
+    else:
+        i, j = np.concatenate([e[:, 0], e[:, 1]]), np.concatenate([e[:, 1], e[:, 0]])
+    A = sp.csr_matrix((np.ones(len(i)), (i, j)), (n, n))
+    return sp.diags(1 / np.maximum(np.asarray(A.sum(1)).ravel(), 1)) @ A
+
+
+STRIP_PLAN = [(1, [dict(seconds=0.25, drag=6.0)]), (2, [dict(seconds=0.3, drag=4.0)]), (3, [dict(seconds=0.35, drag=5.0, self_r=0.0025)])]
+# leather this thick carries its own weight, which the finest level cannot feel (its threads are too short to pass a load on in time): no weight there
+BOOT_PLAN = [(1, [scaled(INFLATE, 0.5), dict(FALL, seconds=0.6, sway=3.0)]), (2, [dict(FALL, seconds=0.5, sway=3.0, gravity=0.4)]), (3, [dict(seconds=0.3, drag=5.0, gravity=0.0, self_r=0.0028)])]
