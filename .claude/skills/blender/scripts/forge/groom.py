@@ -341,7 +341,7 @@ class Groom:
             _, nn, _ = self.close(C.reshape(-1, 3))
             fine = 0.55 + 0.45 * F.smoothstep(0.2, 0.95, R['m'])
             sets.append(self.cards(R, C, nn.reshape(C.shape), l['width'] * fine * rng.uniform(0.75, 1.25, len(az)), l['kinds'], self.seed * 3 + i,
-                                   roll=l.get('roll', 0.35), columns=columns, axis=self.b.crown))
+                                   roll=l.get('roll', 0.35), columns=l.get('columns', columns), axis=self.b.crown, taper=l.get('taper', (0.62, 0.34))))
         sets.append(self._down(mask, comb))
         n = sum(len(s['R']['p']) for s in sets)
         p = self.part(sets, name, hang=hang)
@@ -367,6 +367,10 @@ class Groom:
             top = F.smoothstep(0.025, 0.075, d[:, 2])
             front = F.smoothstep(-0.06, 0.02, d[:, 0])
             out = unit((p - w) * np.array([1.0, 1.0, 0.35]))
+            r = np.linalg.norm((p - w)[:, :2], axis=1)[:, None]                 # at the whorl itself the hair turns, and its middle is covered from behind
+            turn = np.stack([-out[:, 1], out[:, 0], np.zeros(len(p))], 1)
+            near = F.smoothstep(0.034, 0.008, r)
+            out = unit(out * (1 - 0.6 * near) + turn * 0.8 * near + np.array([0.9, 0.0, 0.0]) * near * (p[:, :1] < w[0]))
             fwd = np.stack([np.full(len(p), 1.0 * forward), np.full(len(p), sweep), np.full(len(p), -0.05)], 1)
             side = np.stack([0.30 * np.ones(len(p)), 0.10 * np.sign(d[:, 1]), -np.ones(len(p))], 1)
             nape = np.stack([np.zeros(len(p)), -4.0 * d[:, 1], -np.ones(len(p))], 1)
@@ -386,13 +390,17 @@ class Groom:
         lift = lambda s: lambda az, el: np.clip(s * vol * (0.15 + 0.32 * top(az, el) + 0.10 * front(az, el)) * (1 - 0.7 * nape(az, el)), 0, 0.9)
         r = 1 / math.sqrt(dens)
         fall = lambda az, el: 0.50 + 0.18 * top(az, el) - 0.18 * front(az, el)
-        L = [dict(radius=0.0060 * r, length=length(0.010, 0.0), lift=lift(0.50), fall=fall, clear=(0.0008, 0.0030 * vol), width=0.0130, kinds=['dense'], clump=(0.016, 0.35), wave=(0.004, 22.0)),
-             dict(radius=0.0074 * r, length=length(0.040, 0.050), lift=lift(0.95), fall=fall, clear=(0.0008, 0.0075 * vol), width=0.0125, kinds=['dense', 'medium']),
-             dict(radius=0.0088 * r, length=length(0.050, 0.066), lift=lift(1.25), fall=fall, clear=(0.0008, 0.0120 * vol), width=0.0120, kinds=['medium', 'loose'], wave=(0.009, 20.0)),
-             dict(radius=0.0165 * r, length=length(0.058, 0.080), lift=lift(1.45), fall=fall, clear=(0.0008, 0.0165 * vol), width=0.0105, kinds=['loose', 'wisp'], wave=(0.013, 20.0), clump=(0.02, 0.3)),
+        rear = lambda az, el: F.smoothstep(70, 120, np.abs(az) * deg) * F.smoothstep(-45, -5, el * deg)       # the back: longer, lying on itself, its ends thin
+        long = lambda f_, a: lambda az, el: f_(az, el) + k * a * rear(az, el)
+        flat = lambda f_: lambda az, el: f_(az, el) * (1 - 0.55 * rear(az, el))
+        thin = (0.62, 0.10)
+        L = [dict(radius=0.0068 * r, length=long(length(0.010, 0.0), 0.012), lift=flat(lift(0.50)), fall=fall, clear=(0.0008, 0.0030 * vol), width=0.0150, kinds=['dense'], clump=(0.016, 0.35), wave=(0.004, 22.0), columns=2, steps=6),
+             dict(radius=0.0082 * r, length=long(length(0.040, 0.050), 0.018), lift=flat(lift(0.95)), fall=fall, clear=(0.0008, 0.0070 * vol), width=0.0140, kinds=['dense', 'medium'], columns=2, steps=8, taper=(0.62, 0.22)),
+             dict(radius=0.0092 * r, length=long(length(0.050, 0.066), 0.026), lift=flat(lift(1.25)), fall=fall, clear=(0.0008, 0.0110 * vol), width=0.0125, kinds=['medium', 'loose'], wave=(0.009, 20.0), steps=9, taper=thin),
+             dict(radius=0.0150 * r, length=long(length(0.058, 0.080), 0.030), lift=flat(lift(1.40)), fall=fall, clear=(0.0008, 0.0150 * vol), width=0.0110, kinds=['loose', 'wisp'], wave=(0.013, 20.0), clump=(0.02, 0.3), steps=9, taper=thin),
              # the fringe: heavier locks from the front of the crown that drop across the forehead
              dict(radius=0.0100 * r, length=lambda az, el: k * (0.095 + 0.055 * front(az, el)), lift=0.30 * vol, fall=0.30, clear=(0.0010, 0.0095 * vol), width=0.0130, kinds=['medium', 'medium', 'loose'],
-                  wave=(0.012, 16.0), clump=(0.024, 0.75), steps=14, where=lambda az, el: F.smoothstep(62, 40, np.abs(az) * deg) * F.smoothstep(33, 40, el * deg) * F.smoothstep(72, 60, el * deg))]
+                  wave=(0.012, 16.0), clump=(0.024, 0.75), steps=11, taper=(0.62, 0.14), where=lambda az, el: F.smoothstep(62, 40, np.abs(az) * deg) * F.smoothstep(33, 40, el * deg) * F.smoothstep(72, 60, el * deg))]
         return self._layers(L, self._whorl(-0.70), columns=columns)
 
     def _short(self, k, vol, dens, part, columns):

@@ -84,7 +84,7 @@ def material(mat):
         b.inputs['Specular IOR Level'].default_value = 0.42 if kind == 'skin' else 0.5
     if kind == 'hair':
         b.inputs['Anisotropic'].default_value = 0.35
-        b.inputs['Specular IOR Level'].default_value = 0.22
+        b.inputs['Specular IOR Level'].default_value = 0.15
         b.inputs['Transmission Weight'].default_value = 0.0
     m.use_backface_culling = False
     return m
@@ -152,7 +152,16 @@ def _weld_normals(v, tri):
 
 
 def look(parts, pose=None, expression=None):
-    return [mesh(p, pose, expression) for p in parts]
+    obs = [mesh(p, pose, expression) for p in parts]
+    skin = [o for o, p in zip(obs, parts) if p.mat.get('skin') or p.mat.get('kind') == 'skin']
+    if len(skin) > 1:                                         # light wanders below the skin within one object only: as two, the neck shows a line
+        bpy.ops.object.select_all(action='DESELECT')
+        for o in skin:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = skin[0]
+        bpy.ops.object.join()
+        obs = [o for o in obs if o not in skin[1:]]
+    return obs
 
 
 def world(color=(0.05, 0.055, 0.065), strength=1.0):

@@ -88,7 +88,7 @@ class Outfit:
 
     # -------------------------------------------------- hard parts
     def solid(self, v, faces, swatch, rigid=True, smooth=True, at=None):
-        """A hard part in rest pose. It moves with the cloth or body nearest to its middle (rigid) or to each vertex. swatch: name in SWATCHES."""
+        """A hard part in rest pose. It moves with the cloth or body nearest to its middle (rigid; at: to this point instead) or to each vertex. swatch: name in SWATCHES."""
         self.solids.append((np.asarray(v, float), [tuple(f) for f in faces], swatch, rigid, smooth, at))
 
     def on(self, garment, y, z, side=1.0):
@@ -822,7 +822,7 @@ class Outfit:
         o, a, b = self.swatch[name]
         U = o + uv[:, :1] * a + uv[:, 1:] * b
         tree = cKDTree(V0)
-        i = tree.query(vv if not rigid else np.repeat(vv.mean(0)[None], len(vv), 0))[1]
+        i = tree.query(vv if not rigid else np.repeat((vv.mean(0) if at is None else np.asarray(at, float))[None], len(vv), 0))[1]
         return vv, n, U, W0[i], tri
 
 
