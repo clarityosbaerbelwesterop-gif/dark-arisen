@@ -565,7 +565,14 @@ class Outfit:
             back[r] = np.arange(len(r))
             m1, m2 = len(V), len(V) + len(r)
             deep = 0.012
-            V = np.concatenate([V, V[r] - N[r] * th, V[r] - N[r] * th * 0.9 + inn[r] * deep])
+            nl = C.vertex_normals(V, tri)                                       # of the game's mesh itself: the fold has to lie behind that one
+            tree, face_n = BVHTree.FromPolygons(V.tolist(), tri.tolist()), unit(np.cross(V[tri[:, 1]] - V[tri[:, 0]], V[tri[:, 2]] - V[tri[:, 0]]))
+            tip = np.empty((len(r), 3))
+            for a, i in enumerate(r):
+                h, _, k, _ = tree.find_nearest(Vector(V[i] + inn[i] * deep))
+                m = nl[tri[k]].sum(0) + face_n[k]
+                tip[a] = np.array(h) - m / max(np.linalg.norm(m), 1e-9) * (th * 0.9 + 0.0004)
+            V = np.concatenate([V, V[r] - unit(nl[r]) * th, tip])
             U = np.concatenate([U, U[r] + inu[r] * 0.002 / self.metre, U[r] + inu[r] * deep / self.metre])
             nb = N[r].copy()
             N[r] = unit(nb - inn[r] * 0.55)
