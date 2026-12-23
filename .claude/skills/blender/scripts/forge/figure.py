@@ -90,6 +90,21 @@ def material(mat):
     return m
 
 
+def four(w):
+    """The game's four bones per vertex: (index, weight). What the fifth one had is taken off all of them, so a bone fades in and out along a surface
+    and never drops out from one vertex to the next (cloth over skin would tear open there)."""
+    to = H.carried()
+    m = np.zeros_like(w)
+    for i in range(w.shape[1]):
+        m[:, to[i]] += w[:, i]
+    w = m
+    top = np.argsort(-w, axis=1, kind='stable')[:, :5]
+    ww = np.take_along_axis(w, top, 1).astype(np.float32)
+    ww = np.maximum(ww[:, :4] - ww[:, 4:5], 0)
+    ww[ww < 0.004] = 0
+    return top[:, :4], ww / np.maximum(ww.sum(1, keepdims=True), 1e-9)
+
+
 def mesh(part, pose=None, expression=None):
     """A part as a Blender mesh, optionally with an expression ({unit: weight}) and posed (human.Pose)."""
     v, n = part.v, part.n
@@ -102,8 +117,11 @@ def mesh(part, pose=None, expression=None):
             n0 = _weld_normals(part.v, part.tri)
             n = n + _weld_normals(v, part.tri) - n0
     if pose is not None:
-        q = pose.skin(v + 0.0, part.w)
-        n = pose.skin(v + n * 0.001, part.w) - q
+        top, ww = four(np.asarray(part.w, np.float32))                            # exactly what the game will do
+        w = np.zeros_like(part.w, dtype=np.float32)
+        np.put_along_axis(w, top, ww, 1)
+        q = pose.skin(v + 0.0, w)
+        n = pose.skin(v + n * 0.001, w) - q
         v = q
     n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
     me = bpy.data.meshes.new(part.name)
@@ -247,10 +265,7 @@ def write_actor(path, body, parts, generator='Dark Arisen forge (MakeHuman CC0 b
             mats[m['name']] = len(materials)
             materials.append(d)
         w = np.asarray(part.w, np.float32)
-        top = np.argsort(-w, axis=1)[:, :4]
-        ww = np.take_along_axis(w, top, 1)
-        ww[ww < 0.004] = 0
-        ww /= np.maximum(ww.sum(1, keepdims=True), 1e-9)
+        top, ww = four(w)
         top = np.where(ww > 0, top, 0)
         n = part.n / np.maximum(np.linalg.norm(part.n, axis=1, keepdims=True), 1e-12)
         uv = np.stack([part.uv[:, 0], 1 - part.uv[:, 1]], 1)

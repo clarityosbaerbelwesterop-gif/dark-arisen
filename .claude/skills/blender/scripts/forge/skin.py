@@ -295,11 +295,15 @@ class Skin:
     LOOK = dict(photo='young_caucasian_male', tone=None, keep=0.6, weathered=0.3, freckles=0.0, ruddy=0.15, wrinkles=0.3, veins=0.2, grime=0.15, sheen=0.35,
                 stubble=0.0, hair=(0.13, 0.085, 0.055), shaved=0.0, scars=(), brows=0.35, seed=1)
 
-    def __init__(self, body, name, look, out, visible=None, levels=1, size=4096, body_size=2048):
+    def __init__(self, body, name, look, out, visible=None, levels=1, size=4096, body_size=2048, under=None):
         self.b, self.name, self.look, self.out = body, name, dict(self.LOOK, **look), out
         self.levels, self.size, self.body_size = levels, size, body_size
         self.visible = np.ones(len(H.base().groups['body']), bool) if visible is None else visible
         self.masks = vertex_masks(body)
+        self.w = body.w if under is None else under.body_w                     # under clothes (an Outfit) the skin moves with them and lies a little deeper
+        self.sunk = None if under is None else under.body_in
+        if under is not None and visible is None:
+            self.visible = under.visible()
 
     def parts(self):
         out = []
@@ -335,6 +339,8 @@ class Skin:
         tri, ttri = tri.reshape(-1, 3), ttri.reshape(-1, 3)
         S, T, nrm = S[used], T[tused], nrm[used]
         v = S @ b.v
+        if self.sunk is not None:
+            v = v - nrm * np.asarray(S @ self.sunk).ravel()[:, None]
         uv, ph = T @ uvn, T @ B.uv
         attr = np.stack([S @ self.masks[k] for k in self.masks], 1).astype(np.float32)
         mat = self._textures(kind, v, nrm, tri, uv, ph, ttri, attr)
@@ -342,7 +348,7 @@ class Skin:
         pair = tri.ravel().astype(np.int64) * (len(uv) + 1) + ttri.ravel()
         u, first, inv = np.unique(pair, return_index=True, return_inverse=True)
         vi, ti = tri.ravel()[first], ttri.ravel()[first]
-        w = np.asarray(S @ b.w)
+        w = np.asarray(S @ self.w)
         delta = {}
         for unit in H.UNITS:
             d = np.asarray(S @ b.expression({unit: 1.0}))

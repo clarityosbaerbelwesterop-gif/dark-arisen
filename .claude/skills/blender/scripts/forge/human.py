@@ -12,6 +12,7 @@ Sources, both CC0 1.0:
 - the forge cache (sources.py fetches and verifies it): MakeHuman's system assets (skins, eyes, teeth, lashes) and the full target set.
 """
 import gzip
+import functools
 import json
 import math
 import os
@@ -504,6 +505,41 @@ class Pose:
             m = w[:, i] > 1e-5
             out[m] += w[m, i:i + 1] * ((p[m] - self.b.head[i]) @ R[i].T + H[i])
         return out
+
+
+MOTIONS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../../../../Engine/O3DE/DarkArisen/Assets/Art/Characters/Motions'))
+OWN_LIFE = ('jaw', 'eye', 'tongue', 'finger', 'toe', 'metacarpal', 'levator', 'orbicularis', 'oris', 'risorius', 'temporalis', 'special', 'head', 'neck02', 'neck03')
+
+
+@functools.lru_cache(None)
+def carried():
+    """Per bone the bone that really moves it: itself, or its nearest ancestor that turns in at least one clip of the game's library. The game has four
+    bones per vertex; a bone that never turns against its parent must not take one of those places. Face, fingers and toes keep their own (OWN_LIFE)."""
+    B = base()
+    clips = sorted(f for f in os.listdir(MOTIONS) if f.endswith('.gltf'))
+    if len(clips) < 20:
+        raise SystemExit(f'human.carried: only {len(clips)} clips in {MOTIONS}; the list of moving bones cannot be worked out')
+    turn = np.zeros(len(B.bones))
+    for f in clips:
+        g = json.load(open(os.path.join(MOTIONS, f)))
+        uri = g['buffers'][0]['uri']
+        raw = __import__('base64').b64decode(uri.split(',', 1)[1]) if uri.startswith('data:') else open(os.path.join(MOTIONS, uri), 'rb').read()
+        for an in g['animations']:
+            for ch in an['channels']:
+                name = g['nodes'][ch['target']['node']]['name']
+                if ch['target']['path'] != 'rotation' or name not in B.index:
+                    continue
+                a = g['accessors'][an['samplers'][ch['sampler']]['output']]
+                v = g['bufferViews'][a['bufferView']]
+                q = np.frombuffer(raw, np.float32, a['count'] * 4, v.get('byteOffset', 0) + a.get('byteOffset', 0)).reshape(-1, 4)
+                i = B.index[name]
+                turn[i] = max(turn[i], 2 * math.degrees(math.asin(min(1.0, float(np.linalg.norm(q[:, :3], axis=1).max())))))
+    to = np.arange(len(B.bones))
+    for i, n in enumerate(B.bones):                                            # parents come before children
+        if B.parent[i] >= 0 and turn[i] < 0.5 and not n.startswith(OWN_LIFE):
+            to[i] = to[B.parent[i]]
+    print('  bones carried by their parents in all', len(clips), 'clips:', ', '.join(f'{B.bones[i]}>{B.bones[to[i]]}' for i in range(len(to)) if to[i] != i))
+    return to
 
 
 def relax_fingers(pose, curl=0.35):

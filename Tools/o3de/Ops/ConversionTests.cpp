@@ -41,6 +41,67 @@ namespace
         return std::string((std::istreambuf_iterator<char>(Stream)), std::istreambuf_iterator<char>());
     }
 
+    /** How far a clip lifts the shoulder joint against the rib cage, lowest and highest over the clip (m). False if the clip does not say. */
+    bool ShoulderLift(const std::string& Motion, const std::string& Side, double& Low, double& High)
+    {
+        JsonValue G;
+        std::string Error;
+        if (!JsonReader::Parse(Motion, G, Error)) return false;
+        const std::string& Uri = G.Find("buffers")->Items[0].Find("uri")->Text;
+        const std::size_t Comma = Uri.find(',');
+        if (Comma == std::string::npos) return false;
+        std::vector<std::uint8_t> Bytes;
+        std::uint32_t Bits = 0;
+        int Have = 0;
+        for (std::size_t I = Comma + 1; I < Uri.size() && Uri[I] != '='; ++I)
+        {
+            const char C = Uri[I];
+            const int V = C >= 'A' && C <= 'Z' ? C - 'A' : C >= 'a' && C <= 'z' ? C - 'a' + 26 : C >= '0' && C <= '9' ? C - '0' + 52 : C == '+' ? 62 : 63;
+            Bits = (Bits << 6) | static_cast<std::uint32_t>(V);
+            Have += 6;
+            if (Have >= 8)
+            {
+                Have -= 8;
+                Bytes.push_back(static_cast<std::uint8_t>((Bits >> Have) & 255));
+            }
+        }
+        const auto& Nodes = G.Find("nodes")->Items;
+        int Clavicle = -1;
+        double Arm[3] = {0, 0, 0};
+        for (std::size_t I = 0; I < Nodes.size(); ++I)
+        {
+            const std::string& Name = Nodes[I].Find("name")->Text;
+            if (Name == "clavicle." + Side) Clavicle = static_cast<int>(I);
+            if (Name == "shoulder01." + Side || Name == "upperarm01." + Side)
+                for (std::size_t K = 0; K < 3; ++K) Arm[K] += Nodes[I].Find("translation")->Items[K].Number;
+        }
+        const JsonValue& Animation = G.Find("animations")->Items[0];
+        for (const JsonValue& Channel : Animation.Find("channels")->Items)
+        {
+            const JsonValue* Target = Channel.Find("target");
+            if (static_cast<int>(Target->Find("node")->Number) != Clavicle || Target->Find("path")->Text != "rotation") continue;
+            const JsonValue& Sampler = Animation.Find("samplers")->Items[static_cast<std::size_t>(Channel.Find("sampler")->Number)];
+            const JsonValue& Accessor = G.Find("accessors")->Items[static_cast<std::size_t>(Sampler.Find("output")->Number)];
+            const JsonValue& View = G.Find("bufferViews")->Items[static_cast<std::size_t>(Accessor.Find("bufferView")->Number)];
+            const std::size_t First = View.Find("byteOffset") ? static_cast<std::size_t>(View.Find("byteOffset")->Number) : 0;
+            const auto Count = static_cast<std::size_t>(Accessor.Find("count")->Number);
+            if (Count == 0 || First + Count * 16 > Bytes.size()) return false;
+            Low = 1e9;
+            High = -1e9;
+            for (std::size_t K = 0; K < Count; ++K)
+            {
+                float Q[4];
+                std::memcpy(Q, Bytes.data() + First + K * 16, 16);
+                const double X = Q[0], Y = Q[1], Z = Q[2], W = Q[3];
+                const double Up = 2 * (X * Y + Z * W) * Arm[0] + (1 - 2 * (X * X + Z * Z)) * Arm[1] + 2 * (Y * Z - X * W) * Arm[2] - Arm[1];
+                Low = std::min(Low, Up);
+                High = std::max(High, Up);
+            }
+            return true;
+        }
+        return false;
+    }
+
     std::string Base64(const std::vector<std::uint8_t>& Bytes)
     {
         static constexpr char Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -235,6 +296,23 @@ int main()
             "the CMU walk retargets into a motion clip");
         JsonValue Parsed;
         Check(JsonReader::Parse(Actor, Parsed, Error) && JsonReader::Parse(Motion, Parsed, Error), "actor and motion are valid JSON");
+        MotionSpec Stand;                                      // standing at ease: where a wrong collarbone showed most (8 cm of shrug)
+        Stand.Name = "AN_Test_Idle";
+        Stand.Clip = "140_06";
+        Stand.From = 14.4;
+        Stand.To = 17.4;
+        Stand.Loop = true;
+        std::string Standing;
+        Check(Humans.BuildLibraryMotion(Stand, Standing, Problem), "a standing loop builds");
+        for (const char* Side : {"L", "R"})
+        {
+            double Low = 0, High = 0;
+            const bool Known = ShoulderLift(Standing, Side, Low, High);
+            Check(Known, "the standing loop says where the collarbones are");
+            Check(Known && Low > -0.04 && High < 0.02,
+                ("shoulders hang where the body has them, no shrug: " + std::to_string(Low) + " .. " + std::to_string(High) + " m").c_str());
+            Check(ShoulderLift(Motion, Side, Low, High) && High - Low > 0.002, "the collarbone follows the swinging arm");
+        }
         Check(!Humans.BuildFigure("nobody", Jake, Files, Problem), "unknown people fail closed");
         Check(Actor.find("\"targetNames\":[\"eye-left-closure\"") != std::string::npos && Actor.find("\"sparse\"") != std::string::npos &&
                   Actor.find("_Teeth") != std::string::npos,

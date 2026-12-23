@@ -238,6 +238,7 @@ class Outfit:
             return self
         T.tuck(self.g, self.f.skin_field, gap=0.0016)
         self._press_low()
+        self._bind()
         field = self.f.skin_field.copy()                                        # light, measured between the layers as they lie now; what is
         for g in self.g[::-1]:                                                  # underneath never shades what is on top of it
             field.add(g.x, g.tri, C.FABRICS[g.fabric]['thick'] * 0.5 + 0.0002)
@@ -257,7 +258,7 @@ class Outfit:
             q = L['q']
             v = escapes(tree, g.x[:n1], nrm[:n1], dirs) | (escapes(tree, g.x[:n1], -nrm[:n1], dirs[:8]) & (g.parent is not None))
             f = v[q].any(1)
-            for _ in range(1):                                                 # one more row: seams and movement
+            for _ in range(3):                                                 # and what comes out from under an edge when somebody moves
                 w = np.zeros(n1, bool)
                 w[q[f].ravel()] = True
                 f = w[q].any(1)
@@ -269,7 +270,8 @@ class Outfit:
         nb = C.vertex_normals(self.b.v, K.triangulate(faces))
         v = np.zeros(len(self.b.v), bool)
         v[used] = escapes(tree, self.b.v[used], nb[used], dirs, off=0.0003)
-        for _ in range(2):
+        open_ = v.astype(float)
+        for _ in range(1):
             w = v.copy()
             for f in faces:
                 if v[f].any():
@@ -279,10 +281,64 @@ class Outfit:
             if g.name == 'boots':
                 v &= ~((self.b.leg_t > 1.9) & (self.b.region['leg'] + self.b.region['foot'] > 0.5))
         self.body_seen = np.array([v[f].all() if (self.b.leg_t[f] > 1.9).any() and (self.b.region['foot'][f] > 0.2).any() else v[f].any() for f in faces])
+        near = np.zeros(len(v))                                                 # what only shows when somebody moves lies a little deeper than it would
+        cnt = np.zeros(len(v))
+        for f in faces:
+            near[f] += open_[f].mean()
+            cnt[f] += 1
+        near = np.maximum(near / np.maximum(cnt, 1), open_)
+        self.body_in = 0.005 * (1 - F.smoothstep(0.0, 0.5, near)) * v
+        # the skin is the lowest layer: under cloth it moves as the cloth over it does, and that runs out softly into the open skin
+        b = self.b
+        diff, hold = np.zeros_like(np.asarray(b.w, float)), v & (open_ < 0.5)
+        hold = np.nonzero(hold)[0]
+        diff[hold] = self.bones(b.v[hold], np.clip(b.region['arm'] + b.region['hand'], 0, 1)[hold], np.clip(b.region['leg'] + b.region['foot'], 0, 1)[hold]) - b.w[hold]
+        hold = np.isin(np.arange(len(v)), hold)
+        e = np.concatenate([np.stack([f, np.roll(f, -1)], 1) for f in map(np.array, faces)])
+        A = sp.csr_matrix((np.ones(2 * len(e)), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), (len(v), len(v)))
+        A = sp.diags(1 / np.maximum(np.asarray(A.sum(1)).ravel(), 1)) @ A
+        for _ in range(4):
+            diff[~hold] = ((A @ diff) * 0.85)[~hold]
+        self.body_w = np.maximum(b.w + diff, 0)
+        self.body_w = (self.body_w / np.maximum(self.body_w.sum(1, keepdims=True), 1e-9)).astype(np.float32)
         print(f'  body: {self.body_seen.mean() * 100:.0f}% of the skin can be seen')
         return self
 
-    def _press_low(self, need=0.0012, rounds=3):
+    def bones(self, x, arms, legs, near=160, soft=0.028):
+        """Bone weights as a smooth field in space: the skin around the place, evened out over a few centimetres. Every layer reads the same field, so
+        what lies on one another moves as one and nothing comes through. arms, legs: which limb the point belongs to; a sleeve beside the trunk
+        does not listen to the trunk, a trouser leg not to the other leg."""
+        b = self.b
+        if not hasattr(self, '_skin'):
+            on = np.nonzero(b.is_body)[0]
+            t = np.array(K.triangulate([[i for i, _ in H.base().faces[j]] for j in H.base().groups['body']]))
+            ar = np.zeros(len(b.v))
+            np.add.at(ar, t.ravel(), np.repeat(np.linalg.norm(np.cross(b.v[t[:, 1]] - b.v[t[:, 0]], b.v[t[:, 2]] - b.v[t[:, 0]]), axis=1), 3))
+            self._skin = dict(on=on, tree=cKDTree(b.v[on]), area=ar[on], w=np.asarray(b.w, float)[on], side=np.sign(b.v[on, 1]),
+                              arm=np.clip(b.region['arm'] + b.region['hand'], 0, 1)[on], leg=np.clip(b.region['leg'] + b.region['foot'], 0, 1)[on])
+        k_ = self._skin
+        d, i = k_['tree'].query(x, near)
+        k = np.exp(-(d ** 2 - d[:, :1] ** 2) / (2 * soft ** 2)) * k_['area'][i]
+        k *= 1 - F.smoothstep(0.72, 0.96, np.abs(k_['arm'][i] - arms[:, None])) * 0.9999
+        k *= 1 - F.smoothstep(0.5, 0.9, np.minimum(legs[:, None], k_['leg'][i])) * (k_['side'][i] != np.sign(x[:, 1:2])) * 0.9999
+        k /= np.maximum(k.sum(1, keepdims=True), 1e-30)
+        return np.einsum('nk,nkb->nb', k, k_['w'][i])
+
+    def _bind(self, smooth=3):
+        for g in self.g:
+            L = g.levels[0]
+            n1 = L['S'].shape[0]
+            at = lambda k: np.asarray(L['S'] @ g.p.a[k].astype(float)).ravel()
+            W = self.bones(g.x[:n1], at('arms'), at('legs'))
+            q = L['q']
+            e = np.unique(np.sort(np.concatenate([q[:, [0, 1]], q[:, [1, 2]], q[:, [2, 3]], q[:, [3, 0]]]), 1), axis=0)
+            A = sp.csr_matrix((np.ones(2 * len(e)), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), (n1, n1))
+            A = sp.diags(1 / np.maximum(np.asarray(A.sum(1)).ravel(), 1)) @ A
+            for _ in range(smooth):
+                W = 0.5 * W + 0.5 * (A @ W)
+            g.bones = W / np.maximum(W.sum(1, keepdims=True), 1e-9)
+
+    def _press_low(self, need=0.0022, rounds=3):
         """The game's triangles are coarser than the cloth. Where they would cut through the layer above, or stand over its edge, they give way."""
         def low(g):
             q = g.levels[0]['q']
@@ -541,7 +597,7 @@ class Outfit:
         up, first, inv = np.unique(pair, return_index=True, return_inverse=True)
         vi, ti = q.ravel()[first], t.ravel()[first]
         Q = inv.reshape(-1, 4)
-        W = np.asarray(L['S'] @ g.p.a['w'].astype(np.float64))[vi]
+        W = g.bones[vi]
         V, N, U = x[vi].copy(), n[vi].copy(), pk[ti].copy()
         tri = np.concatenate([Q[:, [0, 1, 2]], Q[:, [0, 2, 3]]])
         # turned-in edges

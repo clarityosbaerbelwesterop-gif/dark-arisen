@@ -955,6 +955,7 @@ namespace DarkArisen::Tools::Art::Humans
         Pose Out;
         Out.World.assign(Data.Bones.size(), Quat{});
         Out.Head.assign(Data.Bones.size(), V3{});
+        const int Chest = Clip.Find("Spine1");
         const Quat HipsNow = NormalizeQ(Mul(Yaw, Mul(RNow[Hi], Conj(Hips0))));
 
         struct Target
@@ -963,6 +964,10 @@ namespace DarkArisen::Tools::Art::Humans
             V3 RestUp;
             bool HasUp = false;
             bool Relative = false;  // spine, neck, head: motion relative to the clip's T-pose, on the body's own posture
+            double Twist = 1.0;     // share of the turn about its own length this bone takes over from its parent
+            bool Straight = false;  // the secondary axis is the next segment of the limb
+            int Elbow = -1, UpperArm = -1, LowerArm = -1;
+            bool Girdle = false;    // collarbone: its swing within the rib cage since the T-pose; the clip's bone lies level, the body's does not
         };
         std::vector<Target> Targets(Data.Bones.size());
         for (const Retarget& R : RetargetMap)
@@ -975,6 +980,16 @@ namespace DarkArisen::Tools::Art::Humans
                 Target& T = Targets[static_cast<std::size_t>(Index)];
                 T.From = Clip.Find(Sided(R.From, Left, true));
                 T.To = Clip.Find(Sided(R.To, Left, true));
+                const auto Is = [&Bone](const char* Name) { return Bone.rfind(Name, 0) == 0; };
+                T.Twist = Is("upperarm01") || Is("upperleg01") ? 0.5 : Is("lowerarm01") ? 0.35 : Is("lowerarm02") ? 0.6 : 1.0;
+                T.Straight = Is("upperarm");
+                T.Girdle = Is("clavicle");
+                if (T.Girdle)
+                {
+                    T.Elbow = Clip.Find(Sided("#ForeArm", Left, true));
+                    T.UpperArm = Data.FindBone(Sided("upperarm01.#", Left, false));
+                    T.LowerArm = Data.FindBone(Sided("lowerarm01.#", Left, false));
+                }
                 if (R.UpFrom)
                 {
                     T.UpFrom = Clip.Find(Sided(R.UpFrom, Left, true));
@@ -1017,6 +1032,27 @@ namespace DarkArisen::Tools::Art::Humans
                 const V3 Have = Rotate(ParentQ, RestDir);
                 V3 Want = Normalize(Now[To] - Now[F]);
                 Quat Delta = FromTo(Have, Want);
+                if (T.Girdle && Chest >= 0)
+                {
+                    const auto Ci = static_cast<std::size_t>(Chest);
+                    const Quat Ribs = NormalizeQ(Mul(Yaw, Mul(RNow[Ci], Conj(R0[Ci]))));
+                    Quat Swing = FromTo(Normalize(T0[To] - T0[F]), Rotate(Conj(Ribs), Want));
+                    if (T.Elbow >= 0 && T.UpperArm >= 0 && T.LowerArm >= 0)
+                    {
+                        // The clips hold no collarbone of their own. On a person it follows the arm: about a seventh of the way, up, forward and back.
+                        const V3 RestArm = Normalize(B.Head[static_cast<std::size_t>(T.LowerArm)] - B.Head[static_cast<std::size_t>(T.UpperArm)]);
+                        const V3 Arm = Rotate(Conj(ParentQ), Normalize(Now[static_cast<std::size_t>(T.Elbow)] - Now[To]));
+                        const Quat Full = FromTo(RestArm, Arm);
+                        const V3 Axis{Full.X, Full.Y, Full.Z};
+                        const double Half = Length(Axis);
+                        if (Half > 1e-6)
+                        {
+                            const double Angle = 2.0 * Atan2(Half, std::abs(Full.W));
+                            Swing = Mul(AxisAngle(Axis * ((Full.W < 0 ? -1.0 : 1.0) / Half), std::min(Angle * 0.15, 0.42)), Swing);
+                        }
+                    }
+                    Delta = Mul(Mul(ParentQ, Swing), Conj(ParentQ));
+                }
                 if (T.HasUp)
                 {
                     V3 WantUp = Now[static_cast<std::size_t>(T.UpTo)] - Now[static_cast<std::size_t>(T.UpFrom)];
@@ -1030,7 +1066,22 @@ namespace DarkArisen::Tools::Art::Humans
                         Want = Rotate(Since, RestDir);
                         WantUp = Rotate(Since, T.RestUp);
                     }
+                    const Quat Swing = Delta;
                     Delta = FrameTo(Have, Rotate(ParentQ, T.RestUp), Want, WantUp);
+                    if (!T.Relative)
+                    {
+                        // A limb turns about its length all along itself, not in one joint; and where the next segment runs on straight it says nothing
+                        // about that turn, so then the limb only swings.
+                        const double Off = Length(WantUp) > 1e-9 ? Length(Cross(Want, Normalize(WantUp))) : 0.0;
+                        const double Sure = Clamp((Off - 0.12) / 0.3, 0.0, 1.0);
+                        const double Share = T.Twist * (T.Straight ? Sure * Sure * (3.0 - 2.0 * Sure) : 1.0);
+                        const double Dot4 = Swing.W * Delta.W + Swing.X * Delta.X + Swing.Y * Delta.Y + Swing.Z * Delta.Z;
+                        Quat Turn = Mul(Delta, Conj(Swing));
+                        if (Dot4 < 0) Turn = {-Turn.W, -Turn.X, -Turn.Y, -Turn.Z};
+                        const V3 Axis{Turn.X, Turn.Y, Turn.Z};
+                        const double Half = Length(Axis);
+                        if (Half > 1e-9) Delta = Mul(AxisAngle(Axis * (1.0 / Half), 2.0 * Atan2(Half, Turn.W) * Share), Swing);
+                    }
                 }
                 Q = NormalizeQ(Mul(Delta, ParentQ));
             }
