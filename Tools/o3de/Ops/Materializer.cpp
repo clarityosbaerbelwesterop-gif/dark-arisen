@@ -101,11 +101,20 @@ namespace DarkArisen::Tools
             /** Procedural art that replaces greybox visuals (Tools/o3de/Ops/ArtKit.h); people from ContentSource/ThirdParty. */
             Art::Kit Kit{[this](const std::string& Relative) { return Text(Relative); }};
 
-            /** Every art file produced for this run (textures, models); call once, after the levels. */
+            /** Every art file produced for this run (textures, models), without the weapons that are forged; call once, after the levels. */
             void EmitArt()
             {
                 for (const std::string& Problem : Kit.Problems()) Error("art kit: " + Problem);
-                for (const Art::ArtFile& File : Kit.Files()) Emit(ProjectDir + "/" + File.ProjectRelative, File.Content);
+                for (const Art::ArtFile& File : Kit.Files())
+                    if (!Forged(File.ProjectRelative)) Emit(ProjectDir + "/" + File.ProjectRelative, File.Content);
+            }
+
+            /** Whether a forged weapon lies in the tree for this model of the kit (.claude/skills/blender/scripts/forge/armoury.py writes
+                Assets/Art/Weapons/<Name>/<Name>.gltf). It supersedes the kit's: found by looking, so no list has to be kept. */
+            bool Forged(const std::string& ProjectRelative) const
+            {
+                const std::string Name = Stem(ProjectRelative);
+                return Name.starts_with("SM_Art_Weapon_") && fs::is_regular_file(Repo / ProjectDir / "Assets/Art/Weapons" / Name / (Name + ".gltf"));
             }
 
             bool Ok() const { return Out.Errors.empty(); }

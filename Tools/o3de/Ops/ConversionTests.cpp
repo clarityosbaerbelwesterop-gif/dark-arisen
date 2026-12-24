@@ -429,6 +429,67 @@ int main()
         Check(Placed == 61, "all 61 dungeons (41 named, 20 minor) have a place in the world");
     }
 
+    // Forged weapons (armoury.py): what the engine and the hand expect of every one that lies in the tree.
+    {
+        const std::filesystem::path Weapons = std::filesystem::path(DARKARISEN_REPO_ROOT) / "Engine/O3DE/DarkArisen/Assets/Art/Weapons";
+        const auto ReadText = [](const std::filesystem::path& Path)
+        {
+            std::ifstream Stream(Path, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(Stream)), std::istreambuf_iterator<char>());
+        };
+        int Forged = 0;
+        std::vector<std::filesystem::path> Folders;
+        if (std::filesystem::is_directory(Weapons))
+            for (const auto& Entry : std::filesystem::directory_iterator(Weapons)) Folders.push_back(Entry.path());
+        std::sort(Folders.begin(), Folders.end());
+        for (const std::filesystem::path& Folder : Folders)
+        {
+            const std::string Name = Folder.filename().string();
+            std::string Problem;
+            JsonValue G;
+            Check(Name.starts_with("SM_Art_Weapon_"), (Name + " is named as a weapon of the kit").c_str());
+            const bool Read = JsonReader::Parse(ReadText(Folder / (Name + ".gltf")), G, Problem) && G.Find("nodes") && G.Find("meshes") && G.Find("accessors") &&
+                G.Find("buffers") && G.Find("images");
+            Check(Read, (Name + " is a glTF: " + Problem).c_str());
+            if (!Read) continue;
+            ++Forged;
+            Check(!std::filesystem::exists(Weapons.parent_path() / "Models" / (Name + ".gltf")), (Name + ": the kit's model it supersedes is gone from Models").c_str());
+            for (const JsonValue& Image : G.Find("images")->Items)
+            {
+                const std::filesystem::path Map = Folder / Image.Find("uri")->Text;
+                Check(std::filesystem::is_regular_file(Map) && std::filesystem::file_size(Map) > 1000, (Name + " has its map " + Image.Find("uri")->Text).c_str());
+            }
+            const std::filesystem::path Bin = Folder / G.Find("buffers")->Items[0].Find("uri")->Text;
+            Check(std::filesystem::is_regular_file(Bin) &&
+                    static_cast<double>(std::filesystem::file_size(Bin)) == G.Find("buffers")->Items[0].Find("byteLength")->Number, (Name + " has its whole buffer").c_str());
+            // level of detail n is the node <Name>_lod<n>: O3DE 2605.0 sorts by that ending (Gems/SceneProcessing/Registry/SoftNameSettings.setreg)
+            const std::vector<JsonValue>& Nodes = G.Find("nodes")->Items;
+            Check(Nodes.size() >= 3 && Nodes.size() <= 6, (Name + " has at least two coarser levels and no more than the engine reads").c_str());
+            double Last = 0.0;
+            for (std::size_t I = 0; I < Nodes.size(); ++I)
+            {
+                Check(Nodes[I].Find("name")->Text == Name + (I ? "_lod" + std::to_string(I) : ""), (Name + ": node " + std::to_string(I) + " is named for its level").c_str());
+                const JsonValue& Primitive = G.Find("meshes")->Items[static_cast<std::size_t>(Nodes[I].Find("mesh")->Number)].Find("primitives")->Items[0];
+                const std::vector<JsonValue>& Accessors = G.Find("accessors")->Items;
+                const double Triangles = Accessors[static_cast<std::size_t>(Primitive.Find("indices")->Number)].Find("count")->Number / 3;
+                Check(I == 0 ? Triangles >= 200 && Triangles <= 60000 : Triangles < Last * 0.75, (Name + ": level " + std::to_string(I) + " is coarser than the one before").c_str());
+                Last = Triangles;
+                if (I) continue;
+                // the file's axes are (-x, z, y) of the game: the grip is the origin and the weapon lies along +z
+                const JsonValue& Position = Accessors[static_cast<std::size_t>(Primitive.Find("attributes")->Find("POSITION")->Number)];
+                double Lo[3], Hi[3];
+                for (int K = 0; K < 3; ++K)
+                {
+                    Lo[K] = Position.Find("min")->Items[static_cast<std::size_t>(K)].Number;
+                    Hi[K] = Position.Find("max")->Items[static_cast<std::size_t>(K)].Number;
+                    Check(Lo[K] <= 0.005 && Hi[K] >= -0.005, (Name + ": the grip is at the origin").c_str());
+                }
+                Check(Hi[1] - Lo[1] > Hi[0] - Lo[0] && Hi[1] - Lo[1] > Hi[2] - Lo[2] && Hi[1] > 0.05 && Hi[1] - Lo[1] < 3.0, (Name + " lies along the hand's axis, in metres").c_str());
+            }
+        }
+        std::cout << "forged weapons checked: " << Forged << "\n";
+    }
+
     std::cout << (Failures == 0 ? "conversion tests passed\n" : "conversion tests FAILED\n");
     return Failures == 0 ? 0 : 1;
 }

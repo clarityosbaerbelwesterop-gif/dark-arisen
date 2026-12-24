@@ -1,0 +1,691 @@
+"""Hard things, finished: the solids of marmor.py become one game mesh with an atlas, painted maps and levels of detail.
+
+  parts = visible(parts, moving=('cock', 'frizzen'))      # without what nobody can ever see: the barrel inside the stock, the backs of plates
+  T = Atlas('SM_Art_Weapon_Pistol', parts, size=2048, density={'lock_plate': 1.5})
+  T.occlude(); T.edges()                                  # what light and hands reach: ambient occlusion, ridges and hollows, from the geometry itself
+  T.paint({'steel': steel(), 'wood': wood('walnut', along=(1, 0, 0)), 'barrel': steel(brown=0.5)})     # by material label; a part's own name wins
+  T.write(folder, frame=(R, t))                           # <name>.gltf, .bin and maps in the game's frame, levels _lod1.. on the same maps
+  ob = T.object()                                         # the same thing in Blender, in the frame of the script
+
+Lengths are millimetres on the painted side (a scratch is 0.05, a pore 0.3), metres in the mesh. Colours are linear RGB."""
+import json
+import math
+import os
+
+import bpy
+import numpy as np
+from PIL import Image
+from scipy.spatial import cKDTree
+
+import forge as F
+import jit
+
+
+def unit(a):
+    return a / np.maximum(np.linalg.norm(a, axis=-1, keepdims=True), 1e-12)
+
+
+def step(a, b, x):
+    t = np.clip((x - a) / (b - a), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def lerp(a, b, t):
+    t = np.asarray(t, np.float32)
+    return np.asarray(a, np.float32) * (1 - t[:, None]) + np.asarray(b, np.float32) * t[:, None]
+
+
+def srgb(c):
+    """An sRGB colour ('#rrggbb' or 0..1 triple) as linear."""
+    if isinstance(c, str):
+        c = [int(c.lstrip('#')[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    c = np.asarray(c, float)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def _encode(c):
+    c = np.clip(c, 0, 1)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * np.maximum(c, 1e-9) ** (1 / 2.4) - 0.055)
+
+
+def visible(parts, moving=(), samples=24, reach=2.5):
+    """The parts without the triangles no eye can reach from any side. moving: parts that will turn or come off (a cock, a frizzen, a ramrod): they stay whole,
+    and what they cover counts as open. Cycles casts the rays: every triangle gets its own few texels and is kept if one of them sees out."""
+    lost = [k for k in moving if k not in parts]
+    if lost:
+        raise SystemExit(f'hard.visible: no such moving part: {", ".join(lost)}')
+    still = [k for k in parts if k not in moving]
+    v = np.concatenate([parts[k].v for k in still])
+    base = np.cumsum([0] + [len(parts[k].v) for k in still])
+    tri = np.concatenate([parts[k].tri + b for k, b in zip(still, base)])
+    n, cell = len(tri), 5
+    side = math.ceil(math.sqrt(n))
+    s = side * cell
+    me = bpy.data.meshes.new('_seen')
+    me.from_pydata(v.tolist(), [], tri.tolist())
+    at = np.stack([np.arange(n) % side, np.arange(n) // side], 1)[:, None] * cell
+    uv = (at + np.array([[0.1, 0.1], [cell - 0.1, 0.1], [0.1, cell - 0.1]])) / s
+    me.uv_layers.new(name='UVMap').data.foreach_set('uv', uv.astype(np.float32).ravel())
+    ob = F.link(bpy.data.objects.new('_seen', me))
+    a = _bake_ao(ob, s, reach, samples, 0)[:, :, 0][::-1]                       # row 0 at v = 0
+    bpy.data.objects.remove(ob)
+    open_ = a.reshape(side, cell, side, cell).transpose(0, 2, 1, 3).reshape(side * side, -1)[:n].max(1) > 0.0
+    if open_.mean() < 0.05:
+        raise SystemExit(f'hard.visible: only {open_.mean() * 100:.1f} % of the surface sees out, so the bake did not work')
+    # a long triangle may show no more than a corner, between two of its texels: what touches an open triangle of its own part stays too
+    owner = np.repeat(np.arange(len(still)), [len(parts[k].tri) for k in still])
+    _, spot = np.unique(np.concatenate([np.round(v[tri.ravel()] * 1e6), np.repeat(owner, 3)[:, None]], 1), axis=0, return_inverse=True)
+    spot = spot.reshape(-1, 3)
+    near = np.zeros(spot.max() + 1, bool)
+    near[spot[open_]] = True
+    open_ = open_ | near[spot].any(1)
+    out, i = {}, 0
+    for k, q in parts.items():
+        if k in moving:
+            out[k] = q
+            continue
+        on = open_[i:i + len(q.tri)]
+        i += len(q.tri)
+        if not on.any():
+            print(f'  hard.visible: {k} is buried completely and was left out')
+            continue
+        use, t = np.unique(q.tri[on], return_inverse=True)
+        out[k] = type(q)(q.name, q.v[use], q.n[use], t.reshape(-1, 3), q.label[on])
+    print(f'VISIBLE {open_.sum()} of {n} still triangles, {sum(len(parts[k].tri) for k in moving)} moving ones kept whole')
+    return out
+
+
+def simplify(v, tri, error, n, turn, prune=False):
+    """Fewer triangles over the same vertices, seams kept: the surface may stray by `error` metres and its shading by `turn` radians. prune: pieces smaller
+    than the error go altogether."""
+    import ctypes as C
+    from meshoptimizer._loader import lib
+    f = lib.meshopt_simplifyWithAttributes                                      # called here directly: the package's own wrapper passes the error wrongly
+    f.restype = C.c_size_t
+    f.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_size_t, C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_float,
+                  C.c_uint, C.c_void_p]
+    i, p, a = np.ascontiguousarray(tri, np.uint32).ravel(), np.ascontiguousarray(v, np.float32), np.ascontiguousarray(n, np.float32)
+    w = np.full(3, error / float((p.max(0) - p.min(0)).max()) / turn, np.float32)     # the library weighs the normals against the thing's length
+    out = np.zeros_like(i)
+    at = lambda x: x.ctypes.data_as(C.c_void_p)
+    ABSOLUTE, PRUNE = 4, 8
+    m = f(at(out), at(i), len(i), at(p), len(p), 12, at(a), 12, at(w), 3, None, 36, error, ABSOLUTE | (PRUNE if prune else 0), None)
+    return out[:m].reshape(-1, 3).astype(int)
+
+
+def _bake_ao(ob, size, reach, samples, margin):
+    """Ambient occlusion of an object in its own maps, as rows from the top."""
+    sc = bpy.context.scene
+    sc.render.engine = 'CYCLES'
+    sc.cycles.device, sc.cycles.samples = 'CPU', samples
+    if sc.world is None:
+        sc.world = bpy.data.worlds.new('w')
+    sc.world.light_settings.distance = reach
+    m = bpy.data.materials.new('_ao')
+    m.use_nodes = True
+    node = m.node_tree.nodes.new('ShaderNodeTexImage')
+    img = bpy.data.images.new('_ao', size, size, alpha=False, float_buffer=True)
+    img.colorspace_settings.name = 'Non-Color'
+    node.image = img
+    m.node_tree.nodes.active = node
+    ob.data.materials.append(m)
+    hidden = [o for o in sc.objects if o is not ob and not o.hide_render]
+    for o in hidden:
+        o.hide_render = True
+    F.activate(ob)
+    bpy.ops.object.bake(type='AO', margin=margin)
+    for o in hidden:
+        o.hide_render = False
+    a = np.empty(size * size * 4, np.float32)
+    img.pixels.foreach_get(a)
+    bpy.data.images.remove(img)
+    bpy.data.materials.remove(m)
+    return a.reshape(size, size, 4)[::-1].copy()
+
+
+class Texels:
+    """The covered texels of some triangles, as a painter sees them. p, n: position (mm) and normal in the script's frame; ao 0..1; ridge, hollow: worn edges
+    and dirty corners 0..1 at hand's scale; ridge2, hollow2: the same a few millimetres wide."""
+
+    def __init__(self, a, on, seed):
+        for k in ('p', 'n', 'ao', 'ridge', 'hollow', 'ridge2', 'hollow2'):
+            setattr(self, k, getattr(a, k)[on])
+        self.seed, self.mm = seed, a.mm
+
+    def __len__(self):
+        return len(self.p)
+
+    def noise(self, size, octaves=4, seed=0, stretch=None, gain=0.5):
+        """0..1, features about `size` mm across. stretch: (direction, factor) draws them out along a line."""
+        q = self.p.astype(np.float32)
+        if stretch is not None:
+            d = unit(np.asarray(stretch[0], np.float32))
+            q = q + (q @ d)[:, None] * d[None] * (1.0 / stretch[1] - 1.0)
+        return jit.fbm(q + np.float32(17.3 * (seed + self.seed)), np.full(3, 1.0 / size, np.float32), octaves, gain, int(seed + 31 * self.seed) % 9973)
+
+    def spots(self, size, seed=0):
+        """Distance to the nearest of scattered points, in units of their spacing `size`."""
+        return jit.worley((self.p + 5.1 * (seed + self.seed)).astype(np.float32), np.full(3, 1.0 / size, np.float32), 1.0, int(seed + 7 * self.seed) % 9973)[0]
+
+    def scratches(self, count, length, width=0.06, along=None, spread=0.5, seed=0):
+        """0..1: fine straight scratches lying on the surface, mostly along a direction."""
+        rng = np.random.default_rng(1000 * self.seed + seed)
+        out = np.zeros(len(self), np.float32)
+        if not len(self):
+            return out
+        t = cKDTree(self.p[::7])
+        for _ in range(count):
+            i = rng.integers(len(self))
+            c, n = self.p[i], self.n[i]
+            d = rng.normal(0, 1, 3) * (spread if along is not None else 1) + (np.asarray(along, float) if along is not None else 0)
+            d = unit(d - n * (d @ n))
+            L = length * rng.uniform(0.3, 1.0)
+            near = np.asarray(t.query_ball_point(c, L / 2 + 1), int) * 7
+            if not len(near):
+                continue
+            near = (near[:, None] + np.arange(7)[None]).ravel()
+            near = near[near < len(self)]
+            q = self.p[near] - c
+            a = q @ d
+            b = q @ np.cross(n, d) + 0.02 * L * (a / L) ** 2 * rng.normal()
+            s = np.clip(1 - np.abs(b) / (width * rng.uniform(0.6, 1.4) + self.mm * 0.5), 0, 1) * np.clip(1.2 - np.abs(a) / (L / 2), 0, 1) * (np.abs(q @ n) < 1.5) * (self.n[near] @ n > 0.6)
+            out[near] = np.maximum(out[near], s * rng.uniform(0.4, 1.0))
+        return out
+
+
+class Atlas:
+    def __init__(self, name, parts, size=2048, density=None, pad=4, seed=1):
+        import xatlas
+        self.name, self.size, self.seed = name, size, seed
+        self.names = list(parts)
+        v, n, t, self.part, self.label, base = [], [], [], [], [], 0
+        for i, p in enumerate(parts.values()):
+            v.append(p.v); n.append(p.n); t.append(p.tri + base)
+            self.part += [i] * len(p.tri)
+            self.label += list(p.label)
+            base += len(p.v)
+        v, n, t = np.concatenate(v), np.concatenate(n), np.concatenate(t)
+        self.part, self.label = np.array(self.part), np.array(self.label)
+        a = xatlas.Atlas()
+        co, po = xatlas.ChartOptions(), xatlas.PackOptions()
+        co.max_cost, co.normal_deviation_weight, co.roundness_weight, co.straightness_weight, co.normal_seam_weight = 3.0, 1.2, 0.05, 4.0, 1.0
+        po.resolution, po.padding, po.bilinear, po.rotate_charts = size, pad, True, True
+        scale = np.ones(len(v))                                                  # more texels where the eye goes: xatlas shares them out by surface
+        owner = np.zeros(len(v), int)
+        owner[t] = self.part[:, None]
+        for k, f in (density or {}).items():
+            if k not in self.names:
+                raise SystemExit(f'hard.Atlas: density for {k!r}, which is not a part of {name}: {", ".join(self.names)}')
+            scale[owner == self.names.index(k)] = f
+        a.add_mesh((v * 1000 * scale[:, None]).astype(np.float32), t.astype(np.uint32), n.astype(np.float32))
+        a.generate(co, po)
+        m, tri, uv = a[0]
+        if a.atlas_count != 1:
+            raise SystemExit(f'hard.Atlas: {name} needs {a.atlas_count} atlases')
+        self.v, self.n, self.tri, self.uv = v[m], unit(n[m]), tri.astype(int), uv.astype(float)          # v of the uv upwards
+        self.owner = owner[m]
+        e = self.uv[self.tri]
+        flip = ((e[:, 1, 0] - e[:, 0, 0]) * (e[:, 2, 1] - e[:, 0, 1]) - (e[:, 1, 1] - e[:, 0, 1]) * (e[:, 2, 0] - e[:, 0, 0])) < 0
+        if flip.mean() > 0.5:
+            self.uv[:, 0] = 1 - self.uv[:, 0]
+        px = np.stack([self.uv[:, 0] * size, (1 - self.uv[:, 1]) * size], 1)[self.tri]
+        ids, bary = jit.raster(px.astype(np.float64), size, size)
+        self.on = ids >= 0
+        self.ids = ids[self.on]
+        g = lambda x: jit.interp(self.ids, bary[self.on], self.tri, np.ascontiguousarray(x, np.float32))
+        self.p, self.nn = g(self.v * 1000), unit(g(self.n))
+        area = np.linalg.norm(np.cross(self.v[self.tri[:, 1]] - self.v[self.tri[:, 0]], self.v[self.tri[:, 2]] - self.v[self.tri[:, 0]]), axis=1).sum() / 2 * 1e6
+        self.mm = math.sqrt(area / max(1, len(self.ids)))
+        self.n_ = None
+        self.ao = np.ones(len(self.ids), np.float32)
+        self.ridge = self.hollow = self.ridge2 = self.hollow2 = np.zeros(len(self.ids), np.float32)
+        print(f'ATLAS {name}: {len(self.tri)} tris, {a.chart_count} charts, {self.on.mean() * 100:.0f} % of {size} px used, {self.mm:.2f} mm per texel')
+
+    # ---------------------------------------------- what the geometry says
+    def mesh(self, name, level=None):
+        """The thing, or one of its levels of detail, as a Blender object without a material."""
+        v, n, at, tri = (self.v, self.n, self.uv, self.tri) if level is None else self.levels[level]
+        me = bpy.data.meshes.new(name)
+        me.from_pydata(v.tolist(), [], tri.tolist())
+        uv = me.uv_layers.new(name='UVMap')
+        uv.data.foreach_set('uv', at[tri].astype(np.float32).ravel())
+        me.polygons.foreach_set('use_smooth', np.ones(len(tri), bool))
+        me.normals_split_custom_set_from_vertices(n.tolist())
+        return F.link(bpy.data.objects.new(name, me))
+
+    def occlude(self, reach=0.03, samples=32):
+        """Ambient occlusion of the whole thing, baked by Cycles."""
+        ob = self.mesh('_ao')
+        a = _bake_ao(ob, self.size // 2, reach, samples, 6)[:, :, :1].copy()
+        bpy.data.objects.remove(ob)
+        yy, xx = np.nonzero(self.on)
+        self.ao = np.clip(jit.sample(np.ascontiguousarray(a), (xx + 0.5) / self.size, (yy + 0.5) / self.size)[:, 0], 0, 1)
+        return self
+
+    def edges(self, fine=0.9, wide=3.5):
+        """Ridges and hollows: how far the surface round a point falls below its tangent plane, or rises above it. Neighbouring parts count too, so dirt
+        gathers where a plate meets the wood."""
+        rng = np.random.default_rng(self.seed)
+        P = self.v[self.tri] * 1000
+        a = np.linalg.norm(np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]), axis=1) / 2
+        for r, ka, kb in ((fine, 'ridge', 'hollow'), (wide, 'ridge2', 'hollow2')):
+            m = min(1500000, int(a.sum() / (r * 0.28) ** 2))
+            k = rng.choice(len(a), m, p=a / a.sum())
+            r1, r2 = np.sqrt(rng.random(m)), rng.random(m)
+            q = P[k, 0] * (1 - r1)[:, None] + P[k, 1] * (r1 * (1 - r2))[:, None] + P[k, 2] * (r1 * r2)[:, None]
+            t = cKDTree(q)
+            some = np.arange(0, len(self.p), max(1, int((r * 0.18 / self.mm) ** 2)))      # it varies slowly against r: sampled, then spread
+            c = np.zeros(len(some), np.float32)
+            for i in range(0, len(some), 200000):
+                j = some[i:i + 200000]
+                d, w = t.query(self.p[j], 26, distance_upper_bound=r, workers=-1)
+                ok = np.isfinite(d)
+                w = np.where(ok, w, 0)
+                h = ((self.p[j][:, None] - q[w]) * self.nn[j][:, None]).sum(-1) * ok
+                c[i:i + 200000] = h.sum(1) / np.maximum(ok.sum(1), 1) / r
+            if len(some) < len(self.p):
+                d, w = cKDTree(self.p[some]).query(self.p, 6, workers=-1)
+                g = (self.nn[some[w]] * self.nn[:, None]).sum(-1).clip(0.02) ** 4 / (d + 0.05)
+                c = (c[w] * g).sum(1) / g.sum(1)
+            setattr(self, ka, step(0.025, 0.16, c).astype(np.float32))
+            setattr(self, kb, step(0.02, 0.14, -c).astype(np.float32))
+        return self
+
+    # ---------------------------------------------- paint
+    def paint(self, looks, grime=1.0):
+        """looks: {part name or material label: painter}. A painter takes Texels and returns (linear colour, roughness, metal, height in mm)."""
+        n = len(self.ids)
+        self.base, self.rough, self.metal, self.h = np.zeros((n, 3), np.float32), np.full(n, 0.5, np.float32), np.zeros(n, np.float32), np.zeros(n, np.float32)
+        N, self.n = self.n, self.nn                                             # Texels reads the texel normals as n
+        used = set()
+        for i, name in enumerate(self.names):
+            for lab in np.unique(self.label[self.part == i]):
+                key = name if name in looks else lab
+                if key not in looks:
+                    raise SystemExit(f'hard.paint: no look for part {name!r} (label {lab!r}); have {", ".join(looks)}')
+                used.add(key)
+                on = np.nonzero((self.part[self.ids] == i) & (self.label[self.ids] == lab))[0]
+                if not len(on):
+                    continue
+                t = Texels(self, on, self.seed * 100 + i)
+                c, r, m, h = looks[key](t)
+                self.base[on], self.rough[on], self.metal[on], self.h[on] = c, r, m, h
+        self.n = N
+        if set(looks) - used:
+            print('  hard.paint: looks never used:', ', '.join(sorted(set(looks) - used)))
+        # grime where parts meet, whatever they are made of: hands and sea air leave it, cloth does not reach it
+        g = grime * np.clip(0.75 * self.hollow + 0.5 * self.hollow2 + 0.6 * step(0.55, 0.15, self.ao), 0, 1)
+        q = Texels.__new__(Texels)
+        q.p, q.seed, q.mm = self.p, self.seed, self.mm
+        g = (g * (0.45 + 0.75 * q.noise(2.2, 3, 77))).clip(0, 0.92)
+        self.base = lerp(self.base, (0.022, 0.017, 0.012), g * 0.72)
+        self.rough = self.rough + (0.78 - self.rough) * g * 0.7
+        self.metal = self.metal * (1 - 0.7 * g)
+        return self
+
+    def image(self, a, fill):
+        c = a.shape[1]
+        out = np.zeros((self.size, self.size, c), np.float32)
+        out[self.on] = a
+        out, m = jit.dilate(out, self.on, 10)
+        out[~m] = fill
+        return out
+
+    def normal_map(self):
+        """Tangent space normals (OpenGL) of the painted height."""
+        s = self.size
+        H = np.zeros((s, s), np.float32)
+        H[self.on] = self.h
+        own = np.full((s, s), -1, np.int64)
+        own[self.on] = self.ids
+        def slope(axis):
+            a, b = np.roll(H, -1, axis), np.roll(H, 1, axis)
+            oa, ob = np.roll(self.on, -1, axis), np.roll(self.on, 1, axis)
+            num = np.where(oa, a, H) - np.where(ob, b, H)
+            return num / np.maximum(oa.astype(np.float32) + ob, 1) / self.mm
+        gx, gy = slope(1), -slope(0)
+        n = unit(np.stack([-gx, -gy, np.ones_like(gx)], -1))[self.on]
+        return self.image((n * 0.5 + 0.5).astype(np.float32), (0.5, 0.5, 1.0))
+
+    def save(self, folder, stem, quality=92):
+        """<stem>_BaseColor.jpg, _Normal.jpg, _ORM.jpg."""
+        os.makedirs(folder, exist_ok=True)
+        out = {}
+        for tag, a in (('BaseColor', self.image(_encode(self.base).astype(np.float32), 0.0)), ('Normal', self.normal_map()),
+                       ('ORM', self.image(np.stack([self.ao * 0.85 + 0.15, self.rough.clip(0.04, 1), self.metal.clip(0, 1)], 1).astype(np.float32), 0.5))):
+            out[tag] = os.path.join(folder, f'{stem}_{tag}.jpg')
+            Image.fromarray((np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8)).save(out[tag], quality=quality, subsampling=0)
+        self.maps = out
+        return out
+
+    def lods(self, near=2, far=2, first=0.0006, far_size=256):
+        """Levels of detail as [(mesh, far?)]: `near` ones share the vertices and the maps of the thing itself; the `far` ones, for when it is a hand long on
+        the screen, are one welded skin with a small atlas of its own, because the seams of the big one would hold thousands of triangles in place. Level k may
+        stray from the form by first * 2^(k-1) of the thing's length: about a pixel where the engine takes that level."""
+        ext = float((self.v.max(0) - self.v.min(0)).max())
+        out, note = [], []
+        for k in range(near):
+            err = ext * (first * 2 ** (k - 1) if k else first * 0.06)
+            t = simplify(self.v, self.tri, err, self.n, (0.05, 0.22, 0.35, 0.5)[k])
+            out.append((self.v, self.n, self.uv, t))
+            note.append(f'{len(t)} ({err * 1000:.2f} mm)')
+        if far:
+            import xatlas
+            _, one, back = np.unique(np.round(self.v * 2e4).astype(int), axis=0, return_index=True, return_inverse=True)
+            v, t = self.v[one], back.ravel()[self.tri]
+            t = t[(t[:, 0] != t[:, 1]) & (t[:, 1] != t[:, 2]) & (t[:, 2] != t[:, 0])]
+            n = np.zeros_like(v)
+            np.add.at(n, back.ravel(), self.n)
+            err = ext * first * 2 ** (near - 1)
+            t = simplify(v, t, err, unit(n), 0.6, True)
+            use, t = np.unique(t, return_inverse=True)
+            v, n, t = v[use], unit(n[use]), t.reshape(-1, 3)
+            a, co, po = xatlas.Atlas(), xatlas.ChartOptions(), xatlas.PackOptions()
+            co.max_cost, co.normal_deviation_weight, co.roundness_weight, co.straightness_weight, co.normal_seam_weight = 30.0, 0.35, 0.01, 1.0, 0.0
+            po.resolution, po.padding, po.bilinear, po.rotate_charts = far_size, 2, True, True
+            a.add_mesh((v * 1000).astype(np.float32), t.astype(np.uint32), n.astype(np.float32))
+            a.generate(co, po)
+            if a.atlas_count != 1:
+                raise SystemExit(f'hard.lods: the far skin of {self.name} does not fit into {far_size} px')
+            m, t, uv = a[0]
+            v, n, t, uv = v[m], n[m], t.astype(int), uv.astype(float)
+            ids, bary = jit.raster((np.stack([uv[:, 0], 1 - uv[:, 1]], 1) * far_size)[t].astype(np.float64), far_size, far_size)
+            on = ids >= 0
+            g = lambda x: jit.interp(ids[on], bary[on], t, np.ascontiguousarray(x, np.float32))
+            some = np.arange(0, len(self.p), 5)                                 # every far texel takes the mean of what lies under it on the thing itself
+            d, w = cKDTree(self.p[some]).query(g(v * 1000), 24, workers=-1)
+            w = some[w]
+            k = (self.nn[w] * unit(g(n))[:, None]).sum(-1).clip(0.03) / (d + 0.3)
+            mean = lambda x: ((x[w] * (k[..., None] if x.ndim > 1 else k)).sum(1) / (k.sum(1)[:, None] if x.ndim > 1 else k.sum(1))).astype(np.float32)
+            self.far_maps = {}
+            for tag, c in (('BaseColor', _encode(mean(self.base)).astype(np.float32)), ('ORM', np.stack([mean(self.ao) * 0.85 + 0.15, mean(self.rough).clip(0.04, 1), mean(self.metal).clip(0, 1)], 1))):
+                img = np.zeros((far_size, far_size, 3), np.float32)
+                img[on] = c
+                img, ok = jit.dilate(img, on, 6)
+                img[~ok] = c.mean(0)
+                self.far_maps[tag] = img
+            for j in range(far):
+                u = t if j == 0 else simplify(v, t, err * 2 ** j, n, 0.8, True)
+                out.append((v, n, uv, u))
+                note.append(f'{len(u)} ({err * 2 ** j * 1000:.2f} mm, far maps, {a.chart_count} charts)')
+        print(f'LODS {self.name}: {len(self.tri)} ->', ', '.join(note))
+        self.levels, self.near = out, near
+        return out
+
+    def write(self, out_dir, frame, quality=90, **levels):
+        """<out_dir>/<name>/<name>.gltf + .bin + maps. frame: (R, t) from the script's frame to the game's (metres, z up; the file's own axes are
+        (-x, z, y), as in every model of the game). Levels are nodes <name>, <name>_lod1 ...: the endings O3DE's scene builder sorts by
+        (Gems/SceneProcessing/Registry/SoftNameSettings.setreg, release 2605.0). Further words go to lods()."""
+        from figure import _Bin, gltf_v
+        R, t = np.asarray(frame[0], float), np.asarray(frame[1], float)
+        if abs(np.linalg.det(R) - 1) > 1e-6:
+            raise SystemExit('hard.write: the frame must be a pure rotation')
+        self.lods(**levels)
+        stem = self.name[3:] if self.name.startswith('SM_') else self.name
+        folder = os.path.join(out_dir, self.name)
+        maps = self.save(folder, 'T_' + stem, quality)
+        files = [maps[k] for k in ('BaseColor', 'ORM', 'Normal')]
+        mats = [{'name': 'M_' + stem, 'pbrMetallicRoughness': {'baseColorTexture': {'index': 0}, 'metallicRoughnessTexture': {'index': 1}, 'metallicFactor': 1.0, 'roughnessFactor': 1.0},
+                 'occlusionTexture': {'index': 1}, 'normalTexture': {'index': 2}}]
+        if len(self.levels) > self.near:
+            for tag, im in self.far_maps.items():
+                files.append(os.path.join(folder, f'T_{stem}_Far_{tag}.jpg'))
+                Image.fromarray((np.clip(im, 0, 1) * 255 + 0.5).astype(np.uint8)).save(files[-1], quality=quality, subsampling=0)
+            mats.append({'name': 'M_' + stem + '_Far', 'pbrMetallicRoughness': {'baseColorTexture': {'index': 3}, 'metallicRoughnessTexture': {'index': 4}, 'metallicFactor': 1.0,
+                                                                              'roughnessFactor': 1.0}, 'occlusionTexture': {'index': 4}})
+        b, meshes, nodes = _Bin(), [], []
+        for k, (v, n, uv, tri) in enumerate(self.levels):
+            use, i = np.unique(tri, return_inverse=True)
+            name = self.name + (f'_lod{k}' if k else '')
+            i = i.astype(np.uint16 if len(use) < 65535 else np.uint32).ravel()
+            at = {'POSITION': b.add(gltf_v(v[use] @ R.T + t).astype(np.float32), 'VEC3', bounds=True), 'NORMAL': b.add(gltf_v(n[use] @ R.T).astype(np.float32), 'VEC3'),
+                  'TEXCOORD_0': b.add(np.stack([uv[use, 0], 1 - uv[use, 1]], 1).astype(np.float32), 'VEC2')}
+            meshes.append({'name': name, 'primitives': [{'attributes': at, 'indices': b.add(i, 'SCALAR', 34963), 'material': 0 if k < self.near else 1}]})
+            nodes.append({'name': name, 'mesh': k})
+        g = {'asset': {'version': '2.0', 'generator': 'Dark Arisen forge (hard surfaces)'}, 'scene': 0, 'scenes': [{'nodes': list(range(len(nodes)))}], 'nodes': nodes, 'meshes': meshes,
+             'materials': mats, 'textures': [{'source': i, 'sampler': 0} for i in range(len(files))], 'images': [{'uri': os.path.basename(f)} for f in files],
+             'samplers': [{'magFilter': 9729, 'minFilter': 9987, 'wrapS': 33071, 'wrapT': 33071}],
+             'accessors': b.acc, 'bufferViews': b.views, 'buffers': [{'uri': self.name + '.bin', 'byteLength': len(b.data)}]}
+        with open(os.path.join(folder, self.name + '.bin'), 'wb') as f:
+            f.write(bytes(b.data))
+        with open(os.path.join(folder, self.name + '.gltf'), 'w') as f:
+            f.write(json.dumps(g, indent=1) + '\n')
+        print(f'WRITE {folder}: {sum(os.path.getsize(os.path.join(folder, f)) for f in os.listdir(folder)) / 1e6:.1f} MB')
+        return folder
+
+    def object(self, level=None):
+        """The thing, or one of its levels, as a Blender object with its material on the saved maps."""
+        far = level is not None and level >= self.near
+        ob = self.mesh(self.name + ('' if level is None else f'_level{level}'), level)
+        if far:
+            m = bpy.data.materials.new('M_' + self.name + '_far')
+            m.use_nodes = True
+            nt, b = m.node_tree, m.node_tree.nodes['Principled BSDF']
+            im = []
+            for tag in ('BaseColor', 'ORM'):
+                x = self.far_maps[tag]
+                i = bpy.data.images.new('far_' + tag, x.shape[1], x.shape[0], alpha=False)
+                if tag != 'BaseColor':
+                    i.colorspace_settings.name = 'Non-Color'
+                i.pixels.foreach_set(np.concatenate([x[::-1], np.ones((*x.shape[:2], 1), np.float32)], 2).astype(np.float32).ravel())
+                q = nt.nodes.new('ShaderNodeTexImage')
+                q.image = i
+                im.append(q)
+            sep = nt.nodes.new('ShaderNodeSeparateColor')
+            nt.links.new(im[0].outputs['Color'], b.inputs['Base Color'])
+            nt.links.new(im[1].outputs['Color'], sep.inputs['Color'])
+            nt.links.new(sep.outputs['Green'], b.inputs['Roughness'])
+            nt.links.new(sep.outputs['Blue'], b.inputs['Metallic'])
+        else:
+            im = []
+            for tag in ('BaseColor', 'Normal', 'ORM'):
+                i = bpy.data.images.load(self.maps[tag], check_existing=True)
+                if tag != 'BaseColor':
+                    i.colorspace_settings.name = 'Non-Color'
+                im.append(i)
+            m = F.game_material('M_' + self.name, *im)
+        ob.data.materials.append(m)
+        return ob
+
+
+# ------------------------------------------------------------------ materials
+# Each maker takes its options and returns the painter. Colours linear, from measured metals and from photographs of the real thing.
+
+def steel(brown=0.30, polish=0.55, pits=0.25, along=None, scratch=60, tint=(0.52, 0.515, 0.505), oxide=(0.115, 0.082, 0.060)):
+    """Iron and steel that is cared for but used: grey-brown oxide in clouds, bright where hands and leather rub, pitted where it was let be."""
+    def f(t):
+        cloud = t.noise(16, 5, 1) * 0.65 + t.noise(3.0, 4, 2) * 0.35
+        m = np.clip(brown * 1.5 * step(0.36, 0.68, cloud) + 0.45 * brown * step(0.45, 0.62, t.noise(0.9, 3, 3)) + 0.55 * t.hollow + 0.35 * t.hollow2 - 0.75 * t.ridge - 0.25 * t.ridge2, 0, 1)
+        c = lerp(tint, oxide, m)
+        c = c * (0.90 + 0.20 * t.noise(5, 4, 4))[:, None]
+        spots = step(0.30, 0.12, t.spots(2.6, 5)) * step(0.56, 0.72, t.noise(9, 3, 6)) * pits * 1.6
+        c = lerp(c, (0.085, 0.036, 0.016), spots.clip(0, 0.85))
+        r = 0.50 - 0.26 * polish + 0.26 * m + 0.13 * (t.noise(1.8, 4, 7) - 0.5) + 0.30 * spots - 0.06 * t.ridge
+        s = t.scratches(scratch, 14, 0.05, along, 0.5, 8) if scratch else 0 * r
+        c = lerp(c, np.asarray(tint) * 1.12, 0.45 * s * (1 - m * 0.4))
+        r = r + 0.10 * s
+        h = -0.030 * spots - 0.010 * s - 0.010 * m * t.noise(0.6, 3, 9) + 0.012 * (t.noise(6, 3, 10) - 0.5)
+        if along is not None:                                                   # the draw file's and the stone's marks
+            g = t.noise(0.16, 2, 11, (along, 60))
+            h = h + 0.0035 * (g - 0.5)
+            r = r + 0.10 * (g - 0.5)
+        return c, r, 1 - 0.85 * spots.clip(0, 1) - 0.25 * m, h
+    return f
+
+
+def brass(age=0.45, polish=0.6, scratch=40, clean=(0.78, 0.53, 0.205), patina=(0.215, 0.128, 0.046)):
+    """Cast brass: honey bright on what is touched, brown in the open, nearly black in the corners, a breath of green where salt sat."""
+    def f(t):
+        cloud = t.noise(11, 5, 1) * 0.6 + t.noise(2.4, 4, 2) * 0.4
+        m = np.clip(age * 1.45 * step(0.34, 0.70, cloud) + 0.75 * t.hollow + 0.45 * t.hollow2 - 0.70 * t.ridge - 0.30 * t.ridge2, 0, 1)
+        c = lerp(clean, patina, m) * (0.92 + 0.16 * t.noise(4, 3, 3))[:, None]
+        green = step(0.62, 0.78, t.noise(5, 4, 4)) * step(0.25, 0.8, t.hollow + t.hollow2) * 0.6
+        c = lerp(c, (0.075, 0.115, 0.075), green)
+        s = t.scratches(scratch, 9, 0.05, None, 1, 5) if scratch else np.zeros(len(t), np.float32)
+        r = 0.44 - 0.24 * polish + 0.28 * m + 0.10 * (t.noise(1.4, 3, 6) - 0.5) + 0.25 * green + 0.10 * s
+        h = 0.030 * (t.noise(5.5, 3, 7) - 0.5) - 0.010 * s - 0.012 * step(0.68, 0.8, t.noise(0.8, 2, 8))
+        return c, r, 1 - 0.55 * green - 0.15 * m, h
+    return f
+
+
+WOODS = {   # light and dark figure, late wood, pore darkness, ring spacing in mm, gloss
+    'walnut': ((0.205, 0.094, 0.040), (0.062, 0.026, 0.012), 0.55, 4.6, 0.50),
+    'oak': ((0.36, 0.215, 0.105), (0.165, 0.086, 0.036), 0.75, 3.0, 0.30),
+    'ash': ((0.50, 0.345, 0.185), (0.27, 0.160, 0.075), 0.55, 3.4, 0.30),
+    'ebony': ((0.034, 0.024, 0.019), (0.012, 0.008, 0.007), 0.30, 2.5, 0.60),
+    'pine': ((0.52, 0.34, 0.165), (0.33, 0.165, 0.062), 0.10, 5.5, 0.22),
+}
+
+
+def wood(kind='walnut', along=(1, 0, 0), centre=(0, 40, 90), wear=0.4, oil=0.6, dents=0.5):
+    """Oiled wood cut from a plank: rings about a pith that lay outside the piece, so the figure opens out over curves as real figure does."""
+    light, dark, pore, ring, gloss = WOODS[kind]
+    def f(t):
+        d = unit(np.asarray(along, np.float32))
+        q = t.p - np.asarray(centre, np.float32)
+        x = q @ d
+        e = q - x[:, None] * d
+        warp = 13.0 * (t.noise(60, 3, 1, (d, 3.5)) - 0.5) + 2.6 * (t.noise(12, 3, 2, (d, 5)) - 0.5)
+        r = np.linalg.norm(e, axis=1) + warp
+        k = r / ring
+        wide = 0.55 + 0.45 * np.interp(np.floor(k) % 7, np.arange(7), [0.2, 0.9, 0.5, 1.0, 0.1, 0.7, 0.4])
+        frac = k - np.floor(k)
+        late = step(0.35, 0.93, frac) * (1 - step(0.95, 1.0, frac)) * wide
+        fig = 0.52 * late + 0.48 * step(0.30, 0.72, t.noise(17, 4, 3, (d, 5)))
+        c = lerp(light, dark, np.clip(fig + 0.18 * (t.noise(0.5, 3, 4, (d, 14)) - 0.5), 0, 1))
+        curl = 0.5 + 0.5 * np.sin((x + 9 * t.noise(22, 3, 5)) * 0.62)               # chatoyance across the grain
+        c = c * (0.93 + 0.14 * curl)[:, None]
+        pores = step(0.60, 0.78, t.noise(0.32, 2, 6, (d, 16))) * (0.35 + 0.65 * step(0.2, 0.8, 1 - frac))
+        c = lerp(c, np.asarray(dark) * 0.35, pore * pores)
+        w = np.clip(wear * (0.95 * t.ridge + 0.55 * t.ridge2) * step(0.32, 0.62, t.noise(3.2, 4, 7)), 0, 1)
+        c = lerp(c, np.asarray(light) * 1.45, 0.75 * w)
+        dirt = np.clip(0.55 * t.hollow2 + 0.35 * step(0.52, 0.75, t.noise(30, 4, 8)), 0, 1)
+        c = c * (1 - 0.42 * dirt)[:, None]
+        dent = step(0.24, 0.06, t.spots(15, 9)) * step(0.45, 0.6, t.noise(24, 2, 10)) * dents
+        s = t.scratches(int(70 * dents), 11, 0.10, None, 1, 11) if dents else np.zeros(len(t), np.float32)
+        c = lerp(c, np.asarray(dark) * 0.5, 0.45 * s + 0.35 * dent)
+        rg = 0.62 - 0.36 * oil * gloss / 0.5 + 0.15 * (t.noise(7, 4, 12) - 0.5) + 0.22 * pores * pore + 0.10 * w + 0.12 * dirt + 0.12 * s
+        h = -0.045 * pores * pore - 0.22 * dent - 0.05 * s + 0.010 * (t.noise(0.35, 2, 13, (d, 20)) - 0.5) - 0.02 * late * (1 - oil) + 0.05 * (t.noise(9, 3, 14) - 0.5)
+        return c, rg, np.zeros(len(t), np.float32), h
+    return f
+
+
+def leather(color=(0.115, 0.052, 0.024), dry=0.4):
+    def f(t):
+        g = t.spots(1.1, 1)
+        c = np.asarray(color, np.float32) * (0.72 + 0.56 * t.noise(5, 4, 2))[:, None]
+        c = lerp(c, np.asarray(color) * 2.4, (0.55 * dry * t.ridge + 0.25 * dry * step(0.6, 0.8, t.noise(2.2, 3, 3))).clip(0, 1))
+        c = c * (0.78 + 0.22 * step(0.05, 0.35, g))[:, None]
+        return c, 0.62 + 0.16 * dry - 0.10 * t.ridge + 0.10 * (t.noise(1.5, 3, 4) - 0.5), np.zeros(len(t), np.float32), 0.05 * step(0.0, 0.4, g) + 0.05 * (t.noise(2.5, 3, 5) - 0.5)
+    return f
+
+
+def flint():
+    """Dark chalcedony with a paler rind, waxy, its scars rippled like shell."""
+    def f(t):
+        a = t.noise(7, 4, 1)
+        c = lerp((0.045, 0.041, 0.038), (0.110, 0.099, 0.086), step(0.40, 0.80, a))
+        c = lerp(c, (0.34, 0.31, 0.26), (0.45 * step(0.78, 0.95, t.noise(14, 3, 2)) + 0.30 * t.ridge).clip(0, 0.6))
+        rip = np.sin(np.linalg.norm(t.p - t.p.mean(0) + 6 * unit(t.n), axis=1) * 5.2 + 3 * a)
+        return c, 0.30 + 0.14 * t.noise(1.5, 3, 3), np.zeros(len(t), np.float32), 0.030 * rip * step(0.4, 0.6, t.noise(4, 2, 4)) + 0.05 * (t.noise(1.2, 3, 5) - 0.5)
+    return f
+
+
+def engraved(painter, lines, depth=0.14, width=0.32, axis=1, side=-1):
+    """A painter with lines cut into it. lines: polylines in the two coordinates other than `axis`; only surface facing `side` along that axis takes them."""
+    from scipy.spatial import cKDTree as K
+    keep = [i for i in range(3) if i != axis]
+    P = []
+    for ln in lines:
+        ln = np.asarray(ln, float)
+        for a, b in zip(ln[:-1], ln[1:]):
+            m = max(2, int(np.linalg.norm(b - a) / 0.05))
+            P.append(a + (b - a) * np.linspace(0, 1, m, endpoint=False)[:, None])
+    tree = K(np.concatenate(P))
+    def f(t):
+        c, r, m, h = painter(t)
+        d, _ = tree.query(t.p[:, keep], distance_upper_bound=width * 3, workers=-1)
+        cut = np.clip(1 - np.where(np.isfinite(d), d, 9.0) / width, 0, 1).astype(np.float32) * step(0.75, 0.92, t.n[:, axis] * side)
+        return lerp(c, (0.020, 0.015, 0.011), 0.85 * step(0.1, 0.8, cut)), r + 0.25 * cut, m * (1 - 0.6 * cut), h - depth * step(0, 1, cut)
+    return f
+
+
+# ------------------------------------------------------------------ looking at it
+
+VIEWS = {'right': (0, 0, 0), 'left': (0, 0, 180), 'above': (90, 0, 0), 'below': (-90, 0, 0), 'front': (0, 0, -90), 'back': (0, 0, 90), 'quarter': (18, 0, -28)}
+
+
+def present(things, path, rows, width=1600, samples=32, lens=85, exposure=0.0):
+    """One labelled picture to judge a thing by, on a dark table under a warm key, a cool strip and a rim light.
+    things: an object, or {name: object}, in the frame of the script (x along the thing, z up, seen from -y). rows: lists of views, each a dict of
+      turn    a name in VIEWS or degrees about x, y, z by which the thing is turned before the camera
+      at      the point looked at, mm (default: the middle); span: mm across the picture (default: all of it)
+      of      which thing; tall: height over width (default: what the thing needs); label; far: metres away instead of a span, as the game's camera would see it."""
+    from mathutils import Matrix, Vector
+    from PIL import ImageDraw, ImageFont
+    things = things if isinstance(things, dict) else {'': things}
+    sc = bpy.context.scene
+    keep = [o for o in sc.objects]
+    for o in keep:
+        o.hide_render = True
+    sc.world = sc.world or bpy.data.worlds.new('w')
+    sc.world.use_nodes = True
+    bg = sc.world.node_tree.nodes['Background']
+    bg.inputs['Color'].default_value, bg.inputs['Strength'].default_value = (0.30, 0.34, 0.40, 1), 0.35
+    m = bpy.data.materials.new('table')
+    m.use_nodes = True
+    b = m.node_tree.nodes['Principled BSDF']
+    b.inputs['Base Color'].default_value, b.inputs['Roughness'].default_value = (0.055, 0.050, 0.046, 1), 0.9
+    bpy.ops.mesh.primitive_plane_add(size=9, location=(0, 0.24, 0), rotation=(math.pi / 2, 0, 0))
+    bpy.context.object.data.materials.append(m)
+    F.light('key', 'AREA', (-0.35, -0.75, 0.75), (0, 0, 0), 9, (1.0, 0.93, 0.84), 0.45)
+    F.light('strip', 'AREA', (0.45, -0.35, 0.55), (0, 0, 0), 5, (0.86, 0.93, 1.0), 0.30)
+    F.light('rim', 'AREA', (-0.2, 0.15, 0.6), (0, 0, 0), 4, (1, 0.95, 0.9), 0.5)
+    try:
+        font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', max(12, width // 80))
+    except OSError:
+        font = ImageFont.load_default()
+    lines = []
+    for row in rows:
+        w, pics = width // len(row), []
+        for q in row:
+            ob = things[q.get('of', next(iter(things)))]
+            P = np.empty(len(ob.data.vertices) * 3)
+            ob.data.vertices.foreach_get('co', P)
+            P = P.reshape(-1, 3)
+            r = q.get('turn', 'right')
+            r = VIEWS[r] if isinstance(r, str) else r
+            R = Matrix.Rotation(math.radians(r[0]), 3, 'X') @ Matrix.Rotation(math.radians(r[1]), 3, 'Y') @ Matrix.Rotation(math.radians(r[2]), 3, 'Z')
+            X = P @ np.array(R).T
+            mid = np.array(R) @ (np.asarray(q['at'], float) / 1000) if 'at' in q else (X.max(0) + X.min(0)) / 2
+            ext = X.max(0) - X.min(0)
+            tall = q.get('tall') or min(1.2, max(0.16, ext[2] / ext[0] * 1.2))
+            span = q['span'] / 1000 if 'span' in q else max(ext[0], ext[2] / tall) * 1.08
+            dist = 0.46 * lens / 36.0 * max(1.0, tall)                           # the table is always half a metre of thing wide
+            if 'far' in q:
+                span = q['far'] * 2 * math.tan(math.radians(35)) * w / 1920      # seen in a 1920 px frame 70 degrees wide
+            k = 0.46 / span
+            ob.matrix_world = Matrix.Scale(k, 4) @ Matrix.Translation(-Vector(mid)) @ R.to_4x4()
+            ob.hide_render = False
+            tmp = f'{path}.part.png'
+            F.shoot(tmp, (0, -dist, 0), (0, 0, 0), lens, (w, int(w * tall)), samples, None, exposure, 'AgX - Medium High Contrast')
+            ob.hide_render = True
+            ob.matrix_world = Matrix.Identity(4)
+            im = Image.open(tmp).convert('RGB')
+            ImageDraw.Draw(im).text((w // 60 + 4, w // 80 + 4), q.get('label', ''), font=font, fill=(225, 220, 210))
+            pics.append(im.copy())
+            os.remove(tmp)
+        lines.append(pics)
+    H_ = [max(i.height for i in p) for p in lines]
+    out = Image.new('RGB', (width, sum(H_)), (30, 28, 26))
+    y = 0
+    for p, h in zip(lines, H_):
+        for i, im in enumerate(p):
+            out.paste(im, (i * (width // len(p)), y))
+        y += h
+    out.save(path, quality=90)
+    for o in [o for o in sc.objects if o not in keep]:
+        bpy.data.objects.remove(o)
+    for o in keep:
+        o.hide_render = False
+    print('SHEET', path)

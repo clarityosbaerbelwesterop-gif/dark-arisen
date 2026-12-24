@@ -1,0 +1,419 @@
+{
+ "asset": {
+  "version": "2.0",
+  "generator": "Dark Arisen forge (hard surfaces)"
+ },
+ "scene": 0,
+ "scenes": [
+  {
+   "nodes": [
+    0,
+    1,
+    2,
+    3
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "name": "SM_Art_Weapon_Pistol",
+   "mesh": 0
+  },
+  {
+   "name": "SM_Art_Weapon_Pistol_lod1",
+   "mesh": 1
+  },
+  {
+   "name": "SM_Art_Weapon_Pistol_lod2",
+   "mesh": 2
+  },
+  {
+   "name": "SM_Art_Weapon_Pistol_lod3",
+   "mesh": 3
+  }
+ ],
+ "meshes": [
+  {
+   "name": "SM_Art_Weapon_Pistol",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0,
+      "NORMAL": 1,
+      "TEXCOORD_0": 2
+     },
+     "indices": 3,
+     "material": 0
+    }
+   ]
+  },
+  {
+   "name": "SM_Art_Weapon_Pistol_lod1",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 4,
+      "NORMAL": 5,
+      "TEXCOORD_0": 6
+     },
+     "indices": 7,
+     "material": 0
+    }
+   ]
+  },
+  {
+   "name": "SM_Art_Weapon_Pistol_lod2",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 8,
+      "NORMAL": 9,
+      "TEXCOORD_0": 10
+     },
+     "indices": 11,
+     "material": 1
+    }
+   ]
+  },
+  {
+   "name": "SM_Art_Weapon_Pistol_lod3",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 12,
+      "NORMAL": 13,
+      "TEXCOORD_0": 14
+     },
+     "indices": 15,
+     "material": 1
+    }
+   ]
+  }
+ ],
+ "materials": [
+  {
+   "name": "M_Art_Weapon_Pistol",
+   "pbrMetallicRoughness": {
+    "baseColorTexture": {
+     "index": 0
+    },
+    "metallicRoughnessTexture": {
+     "index": 1
+    },
+    "metallicFactor": 1.0,
+    "roughnessFactor": 1.0
+   },
+   "occlusionTexture": {
+    "index": 1
+   },
+   "normalTexture": {
+    "index": 2
+   }
+  },
+  {
+   "name": "M_Art_Weapon_Pistol_Far",
+   "pbrMetallicRoughness": {
+    "baseColorTexture": {
+     "index": 3
+    },
+    "metallicRoughnessTexture": {
+     "index": 4
+    },
+    "metallicFactor": 1.0,
+    "roughnessFactor": 1.0
+   },
+   "occlusionTexture": {
+    "index": 4
+   }
+  }
+ ],
+ "textures": [
+  {
+   "source": 0,
+   "sampler": 0
+  },
+  {
+   "source": 1,
+   "sampler": 0
+  },
+  {
+   "source": 2,
+   "sampler": 0
+  },
+  {
+   "source": 3,
+   "sampler": 0
+  },
+  {
+   "source": 4,
+   "sampler": 0
+  }
+ ],
+ "images": [
+  {
+   "uri": "T_Art_Weapon_Pistol_BaseColor.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Pistol_ORM.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Pistol_Normal.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Pistol_Far_BaseColor.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Pistol_Far_ORM.jpg"
+  }
+ ],
+ "samplers": [
+  {
+   "magFilter": 9729,
+   "minFilter": 9987,
+   "wrapS": 33071,
+   "wrapT": 33071
+  }
+ ],
+ "accessors": [
+  {
+   "bufferView": 0,
+   "componentType": 5126,
+   "count": 24069,
+   "type": "VEC3",
+   "min": [
+    -0.08552142977714539,
+    -0.07473599910736084,
+    -0.02745543234050274
+   ],
+   "max": [
+    0.08267757296562195,
+    0.35999998450279236,
+    0.03391280025243759
+   ]
+  },
+  {
+   "bufferView": 1,
+   "componentType": 5126,
+   "count": 24069,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 2,
+   "componentType": 5126,
+   "count": 24069,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 3,
+   "componentType": 5123,
+   "count": 86853,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 4,
+   "componentType": 5126,
+   "count": 10098,
+   "type": "VEC3",
+   "min": [
+    -0.08552142977714539,
+    -0.07459501922130585,
+    -0.0272798053920269
+   ],
+   "max": [
+    0.08263452351093292,
+    0.35999998450279236,
+    0.033809684216976166
+   ]
+  },
+  {
+   "bufferView": 5,
+   "componentType": 5126,
+   "count": 10098,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 6,
+   "componentType": 5126,
+   "count": 10098,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 7,
+   "componentType": 5123,
+   "count": 28011,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 8,
+   "componentType": 5126,
+   "count": 3455,
+   "type": "VEC3",
+   "min": [
+    -0.0851999968290329,
+    -0.07473599910736084,
+    -0.0272798053920269
+   ],
+   "max": [
+    0.08263395726680756,
+    0.35999998450279236,
+    0.033809684216976166
+   ]
+  },
+  {
+   "bufferView": 9,
+   "componentType": 5126,
+   "count": 3455,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 10,
+   "componentType": 5126,
+   "count": 3455,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 11,
+   "componentType": 5123,
+   "count": 9780,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 12,
+   "componentType": 5126,
+   "count": 2384,
+   "type": "VEC3",
+   "min": [
+    -0.0851999968290329,
+    -0.07473599910736084,
+    -0.026320194825530052
+   ],
+   "max": [
+    0.08263395726680756,
+    0.35999998450279236,
+    0.03333962336182594
+   ]
+  },
+  {
+   "bufferView": 13,
+   "componentType": 5126,
+   "count": 2384,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 14,
+   "componentType": 5126,
+   "count": 2384,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 15,
+   "componentType": 5123,
+   "count": 5829,
+   "type": "SCALAR"
+  }
+ ],
+ "bufferViews": [
+  {
+   "buffer": 0,
+   "byteOffset": 0,
+   "byteLength": 288828,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 288828,
+   "byteLength": 288828,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 577656,
+   "byteLength": 192552,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 770208,
+   "byteLength": 173706,
+   "target": 34963
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 943916,
+   "byteLength": 121176,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1065092,
+   "byteLength": 121176,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1186268,
+   "byteLength": 80784,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1267052,
+   "byteLength": 56022,
+   "target": 34963
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1323076,
+   "byteLength": 41460,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1364536,
+   "byteLength": 41460,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1405996,
+   "byteLength": 27640,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1433636,
+   "byteLength": 19560,
+   "target": 34963
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1453196,
+   "byteLength": 28608,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1481804,
+   "byteLength": 28608,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1510412,
+   "byteLength": 19072,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1529484,
+   "byteLength": 11658,
+   "target": 34963
+  }
+ ],
+ "buffers": [
+  {
+   "uri": "SM_Art_Weapon_Pistol.bin",
+   "byteLength": 1541142
+  }
+ ]
+}

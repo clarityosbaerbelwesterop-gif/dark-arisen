@@ -2,6 +2,8 @@
 // documents in docs/design/bosses describe. Every model is held at its origin: the middle of the grip (or of the haft
 // where the hands sit) at (0, 0, 0), the blade or head toward +Z, a cutting edge toward +X, the flats facing +-Y.
 // Only + - * / and sqrt (and the kit's series sine and cosine) reach the output, so every compiler writes the same bytes.
+// Weapons forged as solids (Assets/Art/Weapons/<Name>/, .claude/skills/blender/scripts/forge/armoury.py) keep this frame and
+// supersede the model of the same name here: the materializer leaves the kit's out (Session::Forged).
 
 #include "ArtKit.h"
 #include "ArtKitCore.h"

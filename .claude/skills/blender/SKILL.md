@@ -9,14 +9,16 @@ allowed-tools: Read, Glob, Grep, Write, Bash
 # Blender for the studio
 
 Blender is the studio's eye. Any CCGS skill or agent that changes how the game looks or moves renders the result here
-and compares it with the governing design document before it reports. The world, the settlements, the cast and the
-props are **not** made in Blender: the C++ ArtKit writes them byte-identically (`materialize --check`), and outside
-material enters only through the CC0 import pipeline (`import-glb`).
+and compares it with the governing design document before it reports. The C++ ArtKit writes the base of the world, the
+settlements, the cast and the props byte-identically (`materialize --check`), and outside material enters only through
+the CC0 import pipeline (`import-glb`).
 
-**The bosses are the exception (owner's decision, 2026-11-11).** The ArtKit's boss models were rejected as not
-triple-A ("look at Elden Ring ... make them in Blender"). Bosses are therefore sculpted, detailed and baked in Blender
-by the forge scripts in section 6, and their glTF files are committed under `Assets/Art/Creatures/`. Nothing is edited by
-hand: every boss is rebuilt by running its script, which is written from the boss's design document.
+**What must look triple-A is forged instead (owner's decision, 2026-11-11: "look at Elden Ring ... make them in
+Blender", and the whole game after them).** The forge scripts in section 6 build bosses, buildings, people and weapons;
+their glTF files are committed under `Assets/Art/` (`Creatures`, `Buildings`, `Characters`, `Weapons`) and supersede the ArtKit's piece
+by piece. Nothing is edited by hand: everything is rebuilt by running its script, which is written from its design document.
+**Hard things (weapons, fittings, hardware) are modelled in Marmor (owner's request, 2026-12-24), section 7;** Blender
+paints, bakes and shows them.
 
 The scripts below are development tooling for the assistant. They live outside `Source/` and `Tools/`
 (`Docs/NATIVE_CPP_POLICY.md`), the build never uses them, and a render is evidence of the look, never runtime proof
@@ -140,3 +142,30 @@ Run a boss: `<python with bpy> .claude/skills/blender/scripts/forge/<boss>.py --
   or altered stops the run, it is never skipped.
 - The forge output is not byte-identical across Blender versions, so the glTF is committed and `materialize --check`
   does not cover it. Rebuild a boss only on purpose, and say which Blender built it in the commit.
+
+## 7. Hard things: Marmor
+
+[Marmor](https://github.com/AndreaDev3D/Marmor) is a free, headless solid modeller: closed solids, exact cuts, bevels and fillets, and a strict
+check that names the spot where a part is not watertight. It takes the parts Blender's modifiers do badly (locks, guards,
+bevelled plates, screws). It does not do cloth, skin, hair or anatomy; those stay with the forge.
+
+- **Get it** (once, outside the repository; node 18 or newer): `npm pack marmor-3d@0.6.0 && tar -xzf marmor-3d-0.6.0.tgz`, then
+  `export MARMOR=<dir>/package/bin/marmor.mjs`. SHA-256 of the archive:
+  `be2230a276122532c81ec84ec74575c182933ceefed2e5befa9fcbf52d1bd67a`. The bridge refuses any other version and runs it without a network.
+- **Licence:** GPL-3.0-or-later. It is a tool like Blender: nothing of it is stored here or shipped, and what it writes from our scripts is
+  our geometry. Its built-in decals, block font and smart materials are not used, so nothing of its own enters an asset.
+- **Python side** (also needs `xatlas` and `meshoptimizer` in the environment of section 1):
+
+| Module | Does |
+|---|---|
+| `marmor.py` | Runs a Marmor script, takes numpy forms into it (`Solids.skin`, `.mesh`), returns `{part: Solid}` in metres; stops on any part that is not watertight |
+| `arms.py` | The firearms, part by part, and what other weapons share (screws, strips, a flintlock lock, engraving) |
+| `hard.py` | What nobody can see is cut away, one atlas, shadow and wear read from the geometry, painted steel, brass, wood, leather; levels of detail; the glTF; the inspection sheet |
+| `armoury.py` | The driver: `armoury.py` lists every weapon of the kit with and without a recipe; `armoury.py <Name> --sheets <dir>` writes `Assets/Art/Weapons/SM_Art_Weapon_<Name>/` and a picture to judge it by |
+
+- **Frame of a weapon:** the grip at the origin, tip or muzzle along +Z, edge or sights towards +X, right side on +Y, metres.
+- **Levels of detail** are the nodes `<name>_lod1` … `_lod5`; O3DE 2605.0 sorts by that ending
+  (`Gems/SceneProcessing/Registry/SoftNameSettings.setreg`) and takes the next one each time the share of the screen halves. A level may stray from
+  the form by about a pixel at that size; the coarse ones have a small atlas of their own.
+- A forged weapon supersedes the kit's of the same name as soon as its file lies in the tree (`Materializer.cpp`, `Forged`);
+  `DarkArisenConversionTests` checks its frame, maps and levels.
