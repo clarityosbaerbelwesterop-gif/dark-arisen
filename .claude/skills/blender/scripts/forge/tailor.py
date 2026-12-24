@@ -848,7 +848,7 @@ def under(g, zone, gap=0.0045):
 
 def vest_zone(p, L, vee=0.13, half=0.066):
     """Metres inside the edge of a waistcoat, for a piece below it."""
-    return np.minimum.reduce([L.armhole(p, 0.030, 0.030), L.neck(p, 0.010, 0.030), L.vee(p, vee, half, 1.0)])
+    return np.minimum.reduce([L.armhole(p, 0.030, 0.030), L.neck(p, 0.005, 0.048), L.vee(p, vee, half, 1.0)])
 
 
 def collar(shirt, stand=0.028, fall=0.050, points=1.35, fabric=None):
@@ -977,7 +977,7 @@ def vest(fit, fabric='wool', vee=0.13, hem=0.14, fit_ease=1.0, belt=None, top=3)
     y = np.abs(p.v[:, 1])
     front = F.smoothstep(-0.02, 0.05, p.v[:, 0])
     p.cut(p.v[:, 2] - (zh - front * 0.045 * np.interp(y, [0, 0.045, 0.14], [0.75, 1.0, 0.0])), 'hem')
-    p.cut(L.neck(p, 0.010, 0.030), 'neck')
+    p.cut(L.neck(p, 0.005, 0.048), 'neck')
     p.cut(L.vee(p, vee, 0.066, 1.0), 'vee')
     front = p.v[:, 0] > 0
     p.cut(np.where(front, np.abs(p.v[:, 1]) - 0.020 * np.clip((zh + 0.022 - p.v[:, 2]) / 0.05, -1, 1), 1.0), 'point')

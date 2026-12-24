@@ -340,7 +340,8 @@ class Groom:
             C = self.push(C, l['clear'])
             _, nn, _ = self.close(C.reshape(-1, 3))
             fine = 0.55 + 0.45 * F.smoothstep(0.2, 0.95, R['m'])
-            sets.append(self.cards(R, C, nn.reshape(C.shape), l['width'] * fine * rng.uniform(0.75, 1.25, len(az)), l['kinds'], self.seed * 3 + i,
+            wide = np.minimum(l['width'] * fine * rng.uniform(0.75, 1.25, len(az)), 0.34 * f('length') * jitter)      # a short lock is a narrow one
+            sets.append(self.cards(R, C, nn.reshape(C.shape), wide, l['kinds'], self.seed * 3 + i,
                                    roll=l.get('roll', 0.35), columns=l.get('columns', columns), axis=self.b.crown, taper=l.get('taper', (0.62, 0.34))))
         sets.append(self._down(mask, comb))
         n = sum(len(s['R']['p']) for s in sets)

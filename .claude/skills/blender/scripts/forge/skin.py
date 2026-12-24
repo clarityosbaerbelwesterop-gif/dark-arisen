@@ -290,10 +290,10 @@ class Skin:
 
     look keys: photo (system skin folder), tone (sRGB albedo to pull the photo to), keep (how much of the photo's own colour stays),
     weathered, freckles, ruddy, wrinkles, veins, grime, sheen (0..1), stubble (0..1), hair (sRGB, colour of stubble and scalp follicles),
-    shaved (scalp shows cropped hair 0..1), scars [dict(a, b, width, kind)], brows (0..1, a painted under-layer for the brow cards)."""
+    shaved (scalp shows cropped hair 0..1), haired (hair grows over the scalp: what shows between its strips is hair in shade, not skin 0..1), scars [dict(a, b, width, kind)], brows (0..1, a painted under-layer for the brow cards)."""
 
     LOOK = dict(photo='young_caucasian_male', tone=None, keep=0.6, weathered=0.3, freckles=0.0, ruddy=0.15, wrinkles=0.3, veins=0.2, grime=0.15, sheen=0.35,
-                stubble=0.0, hair=(0.13, 0.085, 0.055), shaved=0.0, scars=(), brows=0.35, seed=1)
+                stubble=0.0, hair=(0.13, 0.085, 0.055), shaved=0.0, haired=0.0, scars=(), brows=0.35, seed=1)
 
     def __init__(self, body, name, look, out, visible=None, levels=1, size=4096, body_size=2048, under=None):
         self.b, self.name, self.look, self.out = body, name, dict(self.LOOK, **look), out
@@ -470,6 +470,9 @@ class Skin:
                 c = F.mix(c, np.broadcast_to(hc * 0.7, c.shape), dot * 0.85)
                 h += dot * 0.00006
                 r = r + 0.12 * dot
+            if L['haired'] > 0:
+                k = F.smoothstep(0.35, 0.95, m['scalp']) * (0.86 + 0.28 * (g(1 / 0.004, 3, 69) - 0.5)) * L['haired'] * free
+                c = F.mix(c, np.broadcast_to(hc * 0.8, c.shape), np.clip(k, 0, 0.94).astype(np.float32))
             f1, _, idh = w((1 / 0.0011, 1 / 0.0006, 1 / 0.0011), 71)
             b_m = np.clip(m['brow'] * 1.3, 0, 1) * L['brows'] * free
             c = F.mix(c, np.broadcast_to(hc, c.shape), 0.55 * b_m * F.smoothstep(0.5, 0.2, f1))

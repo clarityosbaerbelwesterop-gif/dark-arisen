@@ -97,14 +97,21 @@ class Outfit:
         h, n, _, _ = t.ray_cast(Vector((side * 0.6, y, z)), Vector((-side, 0, 0)), 1.2)
         if h is None:
             return None
+        ring = garment.x[(np.abs(garment.x[:, 2] - z) < 0.012) & (garment.p.a['arms'].max() < 0.5 or np.abs(garment.x[:, 1]) < 0.16), 0]
+        if (h[0] - 0.5 * (ring.min() + ring.max())) * side < 0:                       # through the neck opening onto the inside of the other half
+            return None
         n = np.array(n)
         return np.array(h), n * (1 if n[0] * side > 0 else -1)
 
     def buttons(self, garment, z0, z1, count, y=-0.007, r=0.0075, swatch='brass'):
+        top = [z for z in np.linspace(z0, z1, 60) if self.on(garment, y, z) is not None]
+        if not top:
+            raise SystemExit(f'outfit: {garment.name} has no front to put buttons on between {z0:.2f} and {z1:.2f}')
+        z1 = min(z1, max(top) - 1.6 * r)                                             # the last one just below the opening
         for z in np.linspace(z0, z1, count):
             hit = self.on(garment, y, z)
             if hit is None:
-                continue
+                raise SystemExit(f'outfit: no cloth of {garment.name} under a button at {z:.3f}')
             p, n = hit
             u = unit(np.cross([0, 0, 1.0], n))
             w = np.cross(n, u)
@@ -675,6 +682,7 @@ class Outfit:
         ss = F.smoothstep
         col, rough, h = np.zeros((n, 3), np.float32), np.zeros(n, np.float32), np.zeros(n, np.float32)
         big, mid = no(R, 1 / 0.16, 3, 1), no(R, 1 / 0.035, 4, 2)
+        pit = self.f.pit
         for k, (g, L) in enumerate(zip(self.g, self.look)):
             m = gid == k
             if not m.any():
@@ -711,12 +719,12 @@ class Outfit:
             seam, edge, fr, tie = e == 1, e == 2, e == 3, e == 4
             pk = no(qs[m], (1 / 0.010, 1 / 0.045, 1), 2, 15)
             hh += (seam | edge) * pk * (0.0 if hide else 0.0011) * ss(0.028, 0.004, d) * ss(0.0, 0.003, d)
-            hh += seam * fold * 0.7 * ss(0.0072, 0.0060, d) - (seam | tie) * fold * 0.9 * ss(0.0012, 0.0, d)
+            hh += seam * fold * 0.45 * ss(0.0076, 0.0056, d) - (seam | tie) * fold * 0.9 * ss(0.0012, 0.0, d)
             hh += edge * fold * ss(hem + 0.0010, hem - 0.0006, d)
             over = fr & (R[m, 1] < 0)
             hh += over * fold * 1.2 * ss(0.0150, 0.0136, d)
             groove = np.maximum.reduce([(seam | tie) * ss(0.0016, 0.0, d), edge * np.exp(-((d - hem - 0.0005) / 0.0009) ** 2) * 0.6, over * np.exp(-((d - 0.0150) / 0.0010) ** 2)])
-            c *= (1 - 0.45 * groove)[:, None]
+            c *= (1 - (0.45 if hide else 0.30) * groove)[:, None]
             st = np.zeros(m.sum(), np.float32)
             for on_, at in ((seam, 0.0050), (edge, hem - 0.0024), (over, 0.0118)):
                 st = np.maximum(st, on_ * ss(max(0.0009, 0.8 * mpp), 0.0003, np.abs(d - at)) * ss(0.36, 0.26, np.abs((s / 0.0046) % 1.0 - 0.5)))
@@ -742,7 +750,7 @@ class Outfit:
                 c = F.mix(c, (c * 0.65 + 0.35 * lum) * 1.45 + 0.012, rub * 0.50)
             c *= (1 + 0.22 * big[m] + 0.16 * mid[m])[:, None]
             low = ss(0.42, 0.03, z) * 0.9
-            sweat = 0.55 * np.exp(-((arm[m]) / 0.10) ** 2) * (np.abs(arms[m] - 0.5) < 0.4) + 0.6 * strip[m] * (arms[m] < 0.5) + 0.35 * edge * ss(0.02, 0.0, d)
+            sweat = 0.7 * np.exp(-(((np.abs(X[m, 1]) - pit[1]) / 0.055) ** 2 + ((z - pit[2] + 0.02) / 0.060) ** 2 + ((X[m, 0] - pit[0]) / 0.075) ** 2)) + 0.6 * strip[m] * (arms[m] < 0.5) + 0.35 * edge * ss(0.02, 0.0, d)
             blot = ss(0.02, 0.22, no(R[m], 1 / 0.07, 4, 17)) * 0.7
             dd = np.clip((0.35 * ss(-2.0, -30.0, cur[m]) + low * (0.6 + 1.6 * np.clip(mid[m] + 0.3, 0, 1)) + sweat + blot) * dirt, 0, 0.9)
             c = F.mix(c, c * np.array([0.60, 0.50, 0.38], np.float32) + np.array([0.012, 0.009, 0.006], np.float32) * low[:, None], dd)
