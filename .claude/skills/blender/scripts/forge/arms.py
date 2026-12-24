@@ -9,98 +9,7 @@ from scipy.spatial import ConvexHull
 
 import marmor as M
 from marmor import curve, pts
-
-
-def unit(a):
-    a = np.asarray(a, float)
-    return a / np.maximum(np.linalg.norm(a, axis=-1, keepdims=True), 1e-12)
-
-
-def ease(a, b, x):
-    t = np.clip((np.asarray(x, float) - a) / (b - a), 0, 1)
-    return t * t * (3 - 2 * t)
-
-
-def table(rows, at):
-    """Smoothly interpolated columns of a table of stations (first column: the parameter, rising)."""
-    from scipy.interpolate import PchipInterpolator
-    r = np.asarray(rows, float)
-    return PchipInterpolator(r[:, 0], r[:, 1:])(at)
-
-
-def screw(S, name, at, r, h, side=-1, slot=17.0):
-    """A slotted screw head on a side of the gun: at (x, y, z) of its seat, looking along y to `side`."""
-    q = 90 if side < 0 else -90
-    dome = [(0, -3), (r * 0.6, -3), (r * 0.6, 0), (r * 0.95, 0), (r, h * 0.12), (r, h * 0.42), (r * 0.93, h * 0.58), (r * 0.74, h * 0.80), (r * 0.42, h * 0.95), (0, h)]
-    S(f'{name} = revolve({pts(dome)}, segs=28) | cut(box({r * 3:.3f},{max(0.7, r * 0.24):.3f},{h:.3f}) | rot(0,0,{slot}) | move(0,0,{h * 1.0:.3f}))'
-      f' | rot({q},0,0) | move({at[0]:.3f},{at[1]:.3f},{at[2]:.3f}) | mat("steel")')
-
-
-class Stock:
-    """The wooden body of a firearm as sections along a bent line: every curve on it (its underside, its sides) can be asked for."""
-
-    def __init__(self, rows, n=40):
-        """rows: (s, x, z, tilt in degrees, up, down, half width, power of the upper half, power of the lower half)."""
-        self.r = np.asarray(rows, float)
-        self.n = n
-        self.span = (self.r[0, 0], self.r[-1, 0])
-
-    def at(self, s):
-        x, z, tilt, hu, hd, w, pu, pd = table(self.r, np.atleast_1d(s)).T
-        a = np.radians(tilt)
-        C = np.stack([x, 0 * x, z], 1)
-        U = np.stack([-np.sin(a), 0 * a, np.cos(a)], 1)                         # up in the section; the stock runs backwards (-x) and bends down
-        return C, U, hu, hd, w, pu, pd
-
-    def rings(self, s, grow=0.0):
-        C, U, hu, hd, w, pu, pd = self.at(s)
-        t = np.arange(self.n) / self.n * 2 * math.pi
-        c, q = np.cos(t), np.sin(t)
-        p = np.where(q >= 0, pu[:, None], pd[:, None])
-        y = np.sign(c) * np.abs(c) ** (2 / p) * (w + grow)[:, None]
-        h = np.sign(q) * np.abs(q) ** (2 / p) * np.where(q >= 0, (hu + grow)[:, None], (hd + grow)[:, None])
-        return C[:, None] + np.stack([0 * y, y, 0 * y], -1) + U[:, None] * h[..., None]
-
-    def point(self, s, t, grow=0.0):
-        """The point at angle t (0: left side, pi/2: top) of the section at s, arrays of one shape."""
-        s, t = np.broadcast_arrays(np.asarray(s, float), np.asarray(t, float))
-        C, U, hu, hd, w, pu, pd = self.at(s.ravel())
-        c, q = np.cos(t.ravel()), np.sin(t.ravel())
-        p = np.where(q >= 0, pu, pd)
-        y = np.sign(c) * np.abs(c) ** (2 / p) * (w + grow)
-        h = np.sign(q) * np.abs(q) ** (2 / p) * (np.where(q >= 0, hu, hd) + grow)
-        return (C + np.stack([0 * y, y, 0 * y], -1) + U * h[:, None]).reshape(s.shape + (3,))
-
-    def under(self, s, off=0.0):
-        """Points on the line along its belly, off mm outside the wood, and the outward direction there."""
-        C, U, _, hd, *_ = self.at(s)
-        return C - U * (hd + off)[:, None], -U
-
-    def top(self, s, off=0.0):
-        C, U, hu, *_ = self.at(s)
-        return C + U * (hu + off)[:, None], U
-
-
-def strip(S, name, P, N, half, thick, k=14, power=4.0, mat='brass'):
-    """A flat bar bent along the path P in the xz plane; N: its outward normal; half width and half thickness per point."""
-    P, N = np.asarray(P, float), unit(N)
-    T = unit(np.gradient(P, axis=0))
-    N = unit(N - T * (N * T).sum(1, keepdims=True))
-    t = np.arange(k) / k * 2 * math.pi
-    c, s = np.cos(t), np.sin(t)
-    e = 2 / power
-    a = (np.sign(c) * np.abs(c) ** e)[None] * np.broadcast_to(half, (len(P),))[:, None]
-    b = (np.sign(s) * np.abs(s) ** e)[None] * np.broadcast_to(thick, (len(P),))[:, None]
-    S.skin('_' + name, P[:, None] + a[..., None] * np.array([0, 1.0, 0]) + b[..., None] * N[:, None])
-    S(f'{name} = _{name} | mat("{mat}")')
-
-
-def side_plate(outline, y0, y1, bevel, side=-1, segs=2):
-    """Marmor text of a plate cut to an outline drawn in (x, z), standing from |y| = y0 to y1 on one side of the gun, its outer rim rounded."""
-    o = np.asarray(outline, float)
-    if side > 0:
-        o = o * [1, -1]
-    return f'extrude2d({pts(o)}, {y0}, {y1}) | bevel(top_rim, {bevel}, {segs}) | rot({90 if side < 0 else -90},0,0)'
+from pieces import Stock, ease, inset, screw, scroll, side_plate, strip, table, unit
 
 
 def flintlock_lock(S, y, x=0.0, z=0.0):
@@ -288,35 +197,6 @@ def pistol(name='pistol', length=265.0, preview=None, view='front', keep=None):
 
 
 # ------------------------------------------------------------------ the engraver's hand
-
-def inset(outline, d):
-    """The line d mm inside a closed outline, without the loops a narrow tail would make."""
-    from scipy.spatial import cKDTree
-    o = np.asarray(outline, float)
-    o = np.concatenate([o[i] + (o[(i + 1) % len(o)] - o[i]) * np.linspace(0, 1, 8, endpoint=False)[:, None] for i in range(len(o))])
-    t = unit(np.roll(o, -1, 0) - np.roll(o, 1, 0))
-    n = np.stack([-t[:, 1], t[:, 0]], 1)
-    area = (o[:, 0] * np.roll(o[:, 1], -1) - np.roll(o[:, 0], -1) * o[:, 1]).sum()
-    q = o + n * d * (1 if area > 0 else -1)
-    q = q[cKDTree(o).query(q)[0] > d * 0.97]
-    return np.concatenate([q, q[:1]])
-
-
-def scroll(at, size, turn=0.0, hand=1, turns=1.35, leaves=3):
-    """A C-scroll with leaves springing from its back, as a list of lines."""
-    a = np.linspace(0, turns * 2 * math.pi, 60)
-    r = size * np.exp(-0.32 * a)
-    p = np.stack([r * np.cos(a), hand * r * np.sin(a)], 1)
-    out = [p]
-    for i in range(leaves):
-        j = 4 + i * 9
-        d, n = unit(p[j + 1] - p[j]), unit(p[j])
-        u = np.linspace(0, 1, 12)[:, None]
-        L = size * (0.62 - 0.12 * i)
-        out += [p[j] + (-d * 0.55 + n * 0.55) * L * u + n * L * 0.30 * np.sin(u * math.pi) * k for k in (0.9, -0.35)]
-    c, q = math.cos(turn), math.sin(turn)
-    return [ln @ np.array([[c, q], [-q, c]]) + np.asarray(at, float) for ln in out]
-
 
 def pistol_looks(info):
     """The paint of a pistol: hard.py's materials, and the engraving on its lock and side plates."""

@@ -159,7 +159,8 @@ bevelled plates, screws). It does not do cloth, skin, hair or anatomy; those sta
 | Module | Does |
 |---|---|
 | `marmor.py` | Runs a Marmor script, takes numpy forms into it (`Solids.skin`, `.mesh`), returns `{part: Solid}` in metres; stops on any part that is not watertight |
-| `arms.py` | The firearms, part by part, and what other weapons share (screws, strips, a flintlock lock, engraving) |
+| `pieces.py` | What everything is put together from: changing sections along a bent line, grips and shafts, wire, straps and cord wound round them, bars, shells, turned parts, screws, lines to engrave |
+| `arms.py`, `blades.py`, … | The recipes, one module per family: every module with `RECIPES = {name: function}` takes part |
 | `hard.py` | What nobody can see is cut away, one atlas, shadow and wear read from the geometry, painted steel, brass, wood, leather; levels of detail; the glTF; the inspection sheet |
 | `armoury.py` | The driver: `armoury.py` lists every weapon of the kit with and without a recipe; `armoury.py <Name> --sheets <dir>` writes `Assets/Art/Weapons/SM_Art_Weapon_<Name>/` and a picture to judge it by |
 

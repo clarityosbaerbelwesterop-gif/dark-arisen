@@ -1,0 +1,449 @@
+{
+ "asset": {
+  "version": "2.0",
+  "generator": "Dark Arisen forge (hard surfaces)"
+ },
+ "scene": 0,
+ "scenes": [
+  {
+   "nodes": [
+    0,
+    1,
+    2,
+    3
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "name": "SM_Art_Weapon_Cutlass",
+   "mesh": 0
+  },
+  {
+   "name": "SM_Art_Weapon_Cutlass_lod1",
+   "mesh": 1
+  },
+  {
+   "name": "SM_Art_Weapon_Cutlass_lod2",
+   "mesh": 2
+  },
+  {
+   "name": "SM_Art_Weapon_Cutlass_lod3",
+   "mesh": 3
+  }
+ ],
+ "meshes": [
+  {
+   "name": "SM_Art_Weapon_Cutlass",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0,
+      "NORMAL": 1,
+      "TEXCOORD_0": 2
+     },
+     "indices": 3,
+     "material": 0
+    }
+   ]
+  },
+  {
+   "name": "SM_Art_Weapon_Cutlass_lod1",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 4,
+      "NORMAL": 5,
+      "TEXCOORD_0": 6
+     },
+     "indices": 7,
+     "material": 0
+    }
+   ]
+  },
+  {
+   "name": "SM_Art_Weapon_Cutlass_lod2",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 8,
+      "NORMAL": 9,
+      "TEXCOORD_0": 10
+     },
+     "indices": 11,
+     "material": 1
+    }
+   ]
+  },
+  {
+   "name": "SM_Art_Weapon_Cutlass_lod3",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 12,
+      "NORMAL": 13,
+      "TEXCOORD_0": 14
+     },
+     "indices": 15,
+     "material": 2
+    }
+   ]
+  }
+ ],
+ "materials": [
+  {
+   "name": "M_Art_Weapon_Cutlass",
+   "pbrMetallicRoughness": {
+    "baseColorTexture": {
+     "index": 0
+    },
+    "metallicRoughnessTexture": {
+     "index": 1
+    },
+    "metallicFactor": 1.0,
+    "roughnessFactor": 1.0
+   },
+   "occlusionTexture": {
+    "index": 1
+   },
+   "normalTexture": {
+    "index": 2
+   }
+  },
+  {
+   "name": "M_Art_Weapon_Cutlass_Lod2",
+   "pbrMetallicRoughness": {
+    "baseColorTexture": {
+     "index": 3
+    },
+    "metallicRoughnessTexture": {
+     "index": 4
+    },
+    "metallicFactor": 1.0,
+    "roughnessFactor": 1.0
+   },
+   "occlusionTexture": {
+    "index": 4
+   }
+  },
+  {
+   "name": "M_Art_Weapon_Cutlass_Lod3",
+   "pbrMetallicRoughness": {
+    "baseColorTexture": {
+     "index": 5
+    },
+    "metallicRoughnessTexture": {
+     "index": 6
+    },
+    "metallicFactor": 1.0,
+    "roughnessFactor": 1.0
+   },
+   "occlusionTexture": {
+    "index": 6
+   }
+  }
+ ],
+ "textures": [
+  {
+   "source": 0,
+   "sampler": 0
+  },
+  {
+   "source": 1,
+   "sampler": 0
+  },
+  {
+   "source": 2,
+   "sampler": 0
+  },
+  {
+   "source": 3,
+   "sampler": 0
+  },
+  {
+   "source": 4,
+   "sampler": 0
+  },
+  {
+   "source": 5,
+   "sampler": 0
+  },
+  {
+   "source": 6,
+   "sampler": 0
+  }
+ ],
+ "images": [
+  {
+   "uri": "T_Art_Weapon_Cutlass_BaseColor.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Cutlass_ORM.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Cutlass_Normal.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Cutlass_Lod2_BaseColor.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Cutlass_Lod2_ORM.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Cutlass_Lod3_BaseColor.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Cutlass_Lod3_ORM.jpg"
+  }
+ ],
+ "samplers": [
+  {
+   "magFilter": 9729,
+   "minFilter": 9987,
+   "wrapS": 33071,
+   "wrapT": 33071
+  }
+ ],
+ "accessors": [
+  {
+   "bufferView": 0,
+   "componentType": 5126,
+   "count": 14239,
+   "type": "VEC3",
+   "min": [
+    -0.051797714084386826,
+    -0.07800000160932541,
+    -0.04100000113248825
+   ],
+   "max": [
+    0.04811380058526993,
+    0.6994202136993408,
+    0.04699999839067459
+   ]
+  },
+  {
+   "bufferView": 1,
+   "componentType": 5126,
+   "count": 14239,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 2,
+   "componentType": 5126,
+   "count": 14239,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 3,
+   "componentType": 5123,
+   "count": 57579,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 4,
+   "componentType": 5126,
+   "count": 6220,
+   "type": "VEC3",
+   "min": [
+    -0.051545675843954086,
+    -0.07800000160932541,
+    -0.040968943387269974
+   ],
+   "max": [
+    0.047932278364896774,
+    0.6994175910949707,
+    0.04690074175596237
+   ]
+  },
+  {
+   "bufferView": 5,
+   "componentType": 5126,
+   "count": 6220,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 6,
+   "componentType": 5126,
+   "count": 6220,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 7,
+   "componentType": 5123,
+   "count": 18963,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 8,
+   "componentType": 5126,
+   "count": 2198,
+   "type": "VEC3",
+   "min": [
+    -0.05168420448899269,
+    -0.07759999483823776,
+    -0.040987201035022736
+   ],
+   "max": [
+    0.047932278364896774,
+    0.6994202136993408,
+    0.04690074175596237
+   ]
+  },
+  {
+   "bufferView": 9,
+   "componentType": 5126,
+   "count": 2198,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 10,
+   "componentType": 5126,
+   "count": 2198,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 11,
+   "componentType": 5123,
+   "count": 5847,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 12,
+   "componentType": 5126,
+   "count": 1446,
+   "type": "VEC3",
+   "min": [
+    -0.05168420448899269,
+    -0.07759999483823776,
+    -0.040987201035022736
+   ],
+   "max": [
+    0.047932278364896774,
+    0.6994202136993408,
+    0.0467601977288723
+   ]
+  },
+  {
+   "bufferView": 13,
+   "componentType": 5126,
+   "count": 1446,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 14,
+   "componentType": 5126,
+   "count": 1446,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 15,
+   "componentType": 5123,
+   "count": 3114,
+   "type": "SCALAR"
+  }
+ ],
+ "bufferViews": [
+  {
+   "buffer": 0,
+   "byteOffset": 0,
+   "byteLength": 170868,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 170868,
+   "byteLength": 170868,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 341736,
+   "byteLength": 113912,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 455648,
+   "byteLength": 115158,
+   "target": 34963
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 570808,
+   "byteLength": 74640,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 645448,
+   "byteLength": 74640,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 720088,
+   "byteLength": 49760,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 769848,
+   "byteLength": 37926,
+   "target": 34963
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 807776,
+   "byteLength": 26376,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 834152,
+   "byteLength": 26376,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 860528,
+   "byteLength": 17584,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 878112,
+   "byteLength": 11694,
+   "target": 34963
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 889808,
+   "byteLength": 17352,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 907160,
+   "byteLength": 17352,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 924512,
+   "byteLength": 11568,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 936080,
+   "byteLength": 6228,
+   "target": 34963
+  }
+ ],
+ "buffers": [
+  {
+   "uri": "SM_Art_Weapon_Cutlass.bin",
+   "byteLength": 942308
+  }
+ ]
+}

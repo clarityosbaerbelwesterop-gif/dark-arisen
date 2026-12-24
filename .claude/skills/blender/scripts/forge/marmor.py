@@ -72,16 +72,21 @@ def curve(points, per=6, closed=False):
 
 class Solid:
     """One part as Marmor returned it, in metres, in the frame of the script. v, n: per corner group (split where shading breaks); tri; label: material
-    name of every triangle ('' where none was given)."""
+    name of every triangle ('' where none was given); thick: its mean thickness (twice volume over surface: a plate's own, a wire's radius)."""
 
-    def __init__(self, name, v, n, tri, label):
+    def __init__(self, name, v, n, tri, label, thick=None):
         self.name, self.v, self.n, self.tri, self.label = name, v, n, tri, label
+        if thick is None:
+            a, b, c = (np.asarray(v, float)[tri[:, i]] for i in range(3))
+            x = np.cross(b - a, c - a)
+            thick = 2 * abs((a * x).sum() / 6) / max(np.linalg.norm(x, axis=1).sum() / 2, 1e-12)
+        self.thick = thick
 
     def moved(self, R, t=(0, 0, 0)):
         R = np.asarray(R, float)
         if np.linalg.det(R) < 0:
             raise SystemExit(f'marmor: {self.name} would be mirrored by this frame')
-        return Solid(self.name, self.v @ R.T + np.asarray(t, float), self.n @ R.T, self.tri, self.label)
+        return Solid(self.name, self.v @ R.T + np.asarray(t, float), self.n @ R.T, self.tri, self.label, self.thick)
 
 
 class Solids:
@@ -100,6 +105,13 @@ class Solids:
         f = [(i * n + j, i * n + (j + 1) % n, (i + 1) * n + (j + 1) % n, (i + 1) * n + j) for i in range(k - 1) for j in range(n)]
         f += [tuple(range(n))[::-1], tuple((k - 1) * n + j for j in range(n))]
         return self.mesh(name, S.reshape(-1, 3), f)
+
+    def ring(self, name, grid):
+        """A solid whose surface closes both ways, like a tyre: grid float[k, n, 3], loops of n points, the last loop joined to the first. For shells with a
+        hole through them (a guard round its blade) and anything bent into a ring."""
+        G = np.asarray(grid, float)
+        k, n, _ = G.shape
+        return self.mesh(name, G.reshape(-1, 3), [(i * n + j, i * n + (j + 1) % n, (i + 1) % k * n + (j + 1) % n, (i + 1) % k * n + j) for i in range(k) for j in range(n)])
 
     def mesh(self, name, v, faces):
         v = np.asarray(v, float)

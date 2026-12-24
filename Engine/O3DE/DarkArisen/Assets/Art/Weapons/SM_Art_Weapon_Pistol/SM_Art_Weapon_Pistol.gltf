@@ -85,7 +85,7 @@
       "TEXCOORD_0": 14
      },
      "indices": 15,
-     "material": 1
+     "material": 2
     }
    ]
   }
@@ -111,7 +111,7 @@
    }
   },
   {
-   "name": "M_Art_Weapon_Pistol_Far",
+   "name": "M_Art_Weapon_Pistol_Lod2",
    "pbrMetallicRoughness": {
     "baseColorTexture": {
      "index": 3
@@ -124,6 +124,22 @@
    },
    "occlusionTexture": {
     "index": 4
+   }
+  },
+  {
+   "name": "M_Art_Weapon_Pistol_Lod3",
+   "pbrMetallicRoughness": {
+    "baseColorTexture": {
+     "index": 5
+    },
+    "metallicRoughnessTexture": {
+     "index": 6
+    },
+    "metallicFactor": 1.0,
+    "roughnessFactor": 1.0
+   },
+   "occlusionTexture": {
+    "index": 6
    }
   }
  ],
@@ -147,6 +163,14 @@
   {
    "source": 4,
    "sampler": 0
+  },
+  {
+   "source": 5,
+   "sampler": 0
+  },
+  {
+   "source": 6,
+   "sampler": 0
   }
  ],
  "images": [
@@ -160,10 +184,16 @@
    "uri": "T_Art_Weapon_Pistol_Normal.jpg"
   },
   {
-   "uri": "T_Art_Weapon_Pistol_Far_BaseColor.jpg"
+   "uri": "T_Art_Weapon_Pistol_Lod2_BaseColor.jpg"
   },
   {
-   "uri": "T_Art_Weapon_Pistol_Far_ORM.jpg"
+   "uri": "T_Art_Weapon_Pistol_Lod2_ORM.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Pistol_Lod3_BaseColor.jpg"
+  },
+  {
+   "uri": "T_Art_Weapon_Pistol_Lod3_ORM.jpg"
   }
  ],
  "samplers": [
@@ -178,7 +208,7 @@
   {
    "bufferView": 0,
    "componentType": 5126,
-   "count": 24069,
+   "count": 24060,
    "type": "VEC3",
    "min": [
     -0.08552142977714539,
@@ -194,25 +224,25 @@
   {
    "bufferView": 1,
    "componentType": 5126,
-   "count": 24069,
+   "count": 24060,
    "type": "VEC3"
   },
   {
    "bufferView": 2,
    "componentType": 5126,
-   "count": 24069,
+   "count": 24060,
    "type": "VEC2"
   },
   {
    "bufferView": 3,
    "componentType": 5123,
-   "count": 86853,
+   "count": 86829,
    "type": "SCALAR"
   },
   {
    "bufferView": 4,
    "componentType": 5126,
-   "count": 10098,
+   "count": 10159,
    "type": "VEC3",
    "min": [
     -0.08552142977714539,
@@ -228,25 +258,25 @@
   {
    "bufferView": 5,
    "componentType": 5126,
-   "count": 10098,
+   "count": 10159,
    "type": "VEC3"
   },
   {
    "bufferView": 6,
    "componentType": 5126,
-   "count": 10098,
+   "count": 10159,
    "type": "VEC2"
   },
   {
    "bufferView": 7,
    "componentType": 5123,
-   "count": 28011,
+   "count": 28167,
    "type": "SCALAR"
   },
   {
    "bufferView": 8,
    "componentType": 5126,
-   "count": 3455,
+   "count": 5712,
    "type": "VEC3",
    "min": [
     -0.0851999968290329,
@@ -254,7 +284,7 @@
     -0.0272798053920269
    ],
    "max": [
-    0.08263395726680756,
+    0.08265720307826996,
     0.35999998450279236,
     0.033809684216976166
    ]
@@ -262,53 +292,53 @@
   {
    "bufferView": 9,
    "componentType": 5126,
-   "count": 3455,
+   "count": 5712,
    "type": "VEC3"
   },
   {
    "bufferView": 10,
    "componentType": 5126,
-   "count": 3455,
+   "count": 5712,
    "type": "VEC2"
   },
   {
    "bufferView": 11,
    "componentType": 5123,
-   "count": 9780,
+   "count": 12678,
    "type": "SCALAR"
   },
   {
    "bufferView": 12,
    "componentType": 5126,
-   "count": 2384,
+   "count": 4240,
    "type": "VEC3",
    "min": [
     -0.0851999968290329,
-    -0.07473599910736084,
-    -0.026320194825530052
+    -0.07416169345378876,
+    -0.0272798053920269
    ],
    "max": [
-    0.08263395726680756,
-    0.35999998450279236,
-    0.03333962336182594
+    0.08265720307826996,
+    0.3599211275577545,
+    0.03391280025243759
    ]
   },
   {
    "bufferView": 13,
    "componentType": 5126,
-   "count": 2384,
+   "count": 4240,
    "type": "VEC3"
   },
   {
    "bufferView": 14,
    "componentType": 5126,
-   "count": 2384,
+   "count": 4240,
    "type": "VEC2"
   },
   {
    "bufferView": 15,
    "componentType": 5123,
-   "count": 5829,
+   "count": 8253,
    "type": "SCALAR"
   }
  ],
@@ -316,104 +346,104 @@
   {
    "buffer": 0,
    "byteOffset": 0,
-   "byteLength": 288828,
+   "byteLength": 288720,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 288828,
-   "byteLength": 288828,
+   "byteOffset": 288720,
+   "byteLength": 288720,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 577656,
-   "byteLength": 192552,
+   "byteOffset": 577440,
+   "byteLength": 192480,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 770208,
-   "byteLength": 173706,
+   "byteOffset": 769920,
+   "byteLength": 173658,
    "target": 34963
   },
   {
    "buffer": 0,
-   "byteOffset": 943916,
-   "byteLength": 121176,
+   "byteOffset": 943580,
+   "byteLength": 121908,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 1065092,
-   "byteLength": 121176,
+   "byteOffset": 1065488,
+   "byteLength": 121908,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 1186268,
-   "byteLength": 80784,
+   "byteOffset": 1187396,
+   "byteLength": 81272,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 1267052,
-   "byteLength": 56022,
+   "byteOffset": 1268668,
+   "byteLength": 56334,
    "target": 34963
   },
   {
    "buffer": 0,
-   "byteOffset": 1323076,
-   "byteLength": 41460,
+   "byteOffset": 1325004,
+   "byteLength": 68544,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 1364536,
-   "byteLength": 41460,
+   "byteOffset": 1393548,
+   "byteLength": 68544,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 1405996,
-   "byteLength": 27640,
+   "byteOffset": 1462092,
+   "byteLength": 45696,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 1433636,
-   "byteLength": 19560,
+   "byteOffset": 1507788,
+   "byteLength": 25356,
    "target": 34963
   },
   {
    "buffer": 0,
-   "byteOffset": 1453196,
-   "byteLength": 28608,
+   "byteOffset": 1533144,
+   "byteLength": 50880,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 1481804,
-   "byteLength": 28608,
+   "byteOffset": 1584024,
+   "byteLength": 50880,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 1510412,
-   "byteLength": 19072,
+   "byteOffset": 1634904,
+   "byteLength": 33920,
    "target": 34962
   },
   {
    "buffer": 0,
-   "byteOffset": 1529484,
-   "byteLength": 11658,
+   "byteOffset": 1668824,
+   "byteLength": 16506,
    "target": 34963
   }
  ],
  "buffers": [
   {
    "uri": "SM_Art_Weapon_Pistol.bin",
-   "byteLength": 1541142
+   "byteLength": 1685330
   }
  ]
 }
