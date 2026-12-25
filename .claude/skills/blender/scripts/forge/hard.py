@@ -422,8 +422,8 @@ class Atlas:
         out[~m] = fill
         return out
 
-    def normal_map(self):
-        """Tangent space normals (OpenGL) of the painted height."""
+    def normals(self):
+        """Tangent space normals (OpenGL) of the painted height and of what the corners' shading lacks, one for every texel."""
         s = self.size
         H = np.zeros((s, s), np.float32)
         H[self.on] = self.h
@@ -437,26 +437,34 @@ class Atlas:
         gx, gy = slope(1)[self.on], -slope(0)[self.on]
         if self.lean is not None:                                               # and what the simplified corners' shading lacks of the full form
             gx, gy = gx - self.lean[:, 0], gy - self.lean[:, 1]
-        n = unit(np.stack([-gx, -gy, np.ones_like(gx)], -1))
-        return self.image((n * 0.5 + 0.5).astype(np.float32), (0.5, 0.5, 1.0))
+        return unit(np.stack([-gx, -gy, np.ones_like(gx)], -1)).astype(np.float32)
+
+    def dulled(self, n):
+        """The roughness, raised where the normals jump from texel to texel: what would glitter as single sparks gives one broad gleam (Toksvig's rule over 3 x 3 texels)."""
+        from scipy.ndimage import uniform_filter
+        a = np.zeros((self.size, self.size, 4), np.float32)
+        a[self.on, :3], a[self.on, 3] = n, 1.0
+        a = uniform_filter(a, (3, 3, 1), mode='constant')[self.on]
+        L = np.clip(np.linalg.norm(a[:, :3], axis=1) / a[:, 3], 0.5, 1.0)
+        return np.sqrt(self.rough.clip(0.04, 1) ** 2 + 0.5 * (1 - L) / L)
 
     def save(self, folder, stem, quality=92):
         """<stem>_BaseColor.jpg, _Normal.jpg, _ORM.jpg, and _Emissive.jpg for a thing that gives light."""
         os.makedirs(folder, exist_ok=True)
-        out = {}
-        for tag, a in (('BaseColor', self.image(_encode(self.base).astype(np.float32), 0.0)), ('Normal', self.normal_map()),
-                       ('ORM', self.image(np.stack([self.ao * 0.85 + 0.15, self.rough.clip(0.04, 1), self.metal.clip(0, 1)], 1).astype(np.float32), 0.5)),
+        out, n = {}, self.normals()
+        for tag, a in (('BaseColor', self.image(_encode(self.base).astype(np.float32), 0.0)), ('Normal', self.image(n * 0.5 + 0.5, (0.5, 0.5, 1.0))),
+                       ('ORM', self.image(np.stack([self.ao * 0.85 + 0.15, self.dulled(n).clip(0.04, 1), self.metal.clip(0, 1)], 1).astype(np.float32), 0.5)),
                        *([] if self.glow is None else [('Emissive', self.image(_encode(self.glow).astype(np.float32), 0.0))])):
             out[tag] = os.path.join(folder, f'{stem}_{tag}.jpg')
             Image.fromarray((np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8)).save(out[tag], quality=quality - 8 * (tag == 'ORM'), subsampling=0)
         self.maps = out
         return out
 
-    def lods(self, near=2, far=2, first=0.0006, far_size=256, fine=()):
+    def lods(self, near=2, far=2, first=0.0006, far_size=256, fine=(), budget=36000):
         """Levels of detail as [(vertices, normals, uv, triangles)]: `near` ones share the vertices and the maps of the thing itself; each of the `far` ones, for when it
         is a hand long on the screen, is a skin of its own with small maps of its own, because the seams of the big atlas would hold thousands of triangles in
         place. Level k may stray from the form by first * 2^(k-1) of the thing's length, about a pixel where the engine takes that level, but never by more than a
-        share of a part's own thickness: a blade stays a blade. fine: parts too thin to be seen that far (wire, studs); the far skins leave them out and keep their colour."""
+        share of a part's own thickness: a blade stays a blade. Level 0 is as true as `budget` triangles allow. fine: parts too thin to be seen that far (wire, studs); the far skins leave them out and keep their colour."""
         ext = float((self.v.max(0) - self.v.min(0)).max())
         lost = [k for k in fine if k not in self.names]
         if lost:
@@ -464,8 +472,12 @@ class Atlas:
         out, note, self.far_maps = [], [], []
         self.lean = self.low = None                                             # what the last call of _shade left over belongs to other triangles
         for k in range(near):
-            err = ext * (first * 2 ** (k - 1) if k else first * 0.06)
-            t = np.concatenate([simplify(self.v, self.tri[self.part == i], min(err, 0.2 * h), self.n, (0.05, 0.22, 0.35, 0.5)[k], uv=self.uv, slip=0.02 / self.size) for i, h in enumerate(self.thick) if (self.part == i).any()])
+            for f in [2 ** (k - 1)] if k else (0.06, 0.08, 0.11, 0.15, 0.20):
+                err = ext * first * f
+                t = np.concatenate([simplify(self.v, self.tri[self.part == i], min(err, 0.2 * h), self.n, 0.22 * 1.6 ** (k - 1) if k else 0.05 * f / 0.06, uv=self.uv, slip=0.02 / self.size)
+                                    for i, h in enumerate(self.thick) if (self.part == i).any()])
+                if len(t) <= budget:
+                    break
             n, off = self._shade(t, keep=k == 0)
             out.append((self.v, n, self.uv, t))
             note.append(f'{len(t)} ({err * 1000:.2f} mm, shading off by {off:.1f} degrees)')

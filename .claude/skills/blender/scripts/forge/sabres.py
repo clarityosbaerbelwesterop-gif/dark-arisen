@@ -260,7 +260,7 @@ class Cast:
             p, n = t.p.astype(float), unit(t.n.astype(float))
             for _ in range(2):
                 p = p - np.clip(self.at(p), -0.3, 0.3)[:, None] * n
-            N = np.concatenate([self.normal(p[i:i + 200000]) for i in range(0, len(p), 200000)])
+            N = np.concatenate([self.normal(p[i:i + 200000], max(0.08, 0.7 * t.mm)) for i in range(0, len(p), 200000)])      # seen as coarsely as a texel sees it
             N = np.where(((N * n).sum(1) < 0.25)[:, None], n, N).astype(np.float32)
             a.nn[on] = t.n = N
             return painter(t)
@@ -381,46 +381,7 @@ def _compiled():
                     bad[i] = bad[j] = 1
         return bad
 
-    @nb.njit(cache=True, fastmath=True)
-    def integrate(right, down, gx, gy, rounds):
-        """Heights whose differences to the right and downwards neighbours come closest to gx and -gy: least squares by conjugate gradients."""
-        n = len(gx)
-        h, r, w = np.zeros(n), np.zeros(n), np.zeros(n)
-        for i in range(n):
-            j = right[i]
-            if j >= 0:
-                g = 0.5 * (gx[i] + gx[j])
-                r[i] -= g; r[j] += g; w[i] += 1; w[j] += 1
-            j = down[i]
-            if j >= 0:
-                g = -0.5 * (gy[i] + gy[j])
-                r[i] -= g; r[j] += g; w[i] += 1; w[j] += 1
-        w = np.maximum(w, 1.0) + 1e-4
-        z = r / w
-        d = z.copy()
-        rz = (r * z).sum()
-        for _ in range(rounds):
-            q = 1e-4 * d
-            for i in range(n):
-                j = right[i]
-                if j >= 0:
-                    e = d[i] - d[j]
-                    q[i] += e; q[j] -= e
-                j = down[i]
-                if j >= 0:
-                    e = d[i] - d[j]
-                    q[i] += e; q[j] -= e
-            a = rz / max((d * q).sum(), 1e-30)
-            h += a * d
-            r -= a * q
-            z = r / w
-            new = (r * z).sum()
-            if new < 1e-10 * n * 1e-4:
-                break
-            d = z + new / max(rz, 1e-30) * d
-            rz = new
-        return h
-    return polygon, crossings, integrate
+    return polygon, crossings
 
 
 def _crossed(v, t):
@@ -430,7 +391,7 @@ def _crossed(v, t):
     return o[np.nonzero(_crossings(np.ascontiguousarray(v, np.float64), np.ascontiguousarray(t[o], np.int64), lo[o], hi[o]))[0]]
 
 
-_poly_nb, _crossings, _integrate = _compiled()
+_poly_nb, _crossings = _compiled()
 
 
 # ------------------------------------------------------------------ blades

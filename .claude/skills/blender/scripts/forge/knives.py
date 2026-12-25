@@ -73,13 +73,15 @@ class Drawn(Blade):
         x = np.unique(np.concatenate([x[np.concatenate([[True], np.diff(x) > 0.14])], np.asarray(parts, float), [length]]))
         self.x = x[~(np.isin(np.arange(len(x)), len(x) - 2) & (length - x < 0.1))]
 
+    point = 0.35                                                                # mm: how wide the blade still is at its tip
+
     def lines(self, x):
         x = np.asarray(x, float)
         u = np.clip(x, self.start, self.L)
         z, d = self.mid(u), (self.mid(u + 0.5) - self.mid(u - 0.5))
         n = np.stack([-d, np.ones_like(d)], -1) / np.sqrt(1 + d * d)[..., None]
         e, b = self.edge_(u), -self.back_(u)
-        return np.stack([x, z], -1), n, b, np.maximum(e, b + 0.35), self.thick_(u) / 2
+        return np.stack([x, z], -1), n, b, np.maximum(e, b + self.point), self.thick_(u) / 2
 
     def nicked(self):
         """How far every station's edge is knocked in."""
@@ -2000,6 +2002,7 @@ def scalpel(preview=None, view='front', keep=None):
     back = curve([(-8, 2.5, 'c'), (0, 2.5, 'c'), (6, 2.5), (13, 3.0), (26, 3.55), (42, 3.6), (54, 3.45, 'c')], 9)
     hollow = lambda x: 0.12 * ease(12, 24, x) * (1 - ease(40, 53, x))
     b = Drawn(54, back, edge, [(-8, 3.4), (0, 3.4), (7, 3.0), (14, 2.2), (30, 1.8), (45, 1.3), (54, 0.4)], cut, [(1, 0), (2, 0), (7, hollow), (1, 0)], stations=44, at=np.linspace(2, 16, 14), tip=20, parts=())
+    b.point = 0.12                                                              # it ends in a point that pricks
     b.solid(S)
     g = Grip([(-112, 0, 4.7, 0.85), (-108, 0, 5.3, 1.05), (-100, 0, 5.6, 1.55), (-88, 0, 5.3, 2.55), (-72, 0, 4.75, 3.05), (-52, 0, 4.55, 3.15), (-30, 0, 4.95, 3.25), (-14, 0, 4.75, 3.05), (-3, 0, 4.1, 2.75)], 3.1)
     xs = np.unique(np.r_[np.linspace(-108, -10.4, 46), -112 + 4.6 * (1 - np.cos(np.linspace(0.10, math.pi / 2, 12)))])
@@ -2021,7 +2024,7 @@ def scalpel(preview=None, view='front', keep=None):
     for i, x in enumerate((-19.5, -27.5)):                                       # the tang's two silver pins, filed flush
         for s in (-1, 1):
             y = float(g.point(np.array([x]), np.array([0.0]))[0, 1])
-            peen(S, f'pin{i}{"lr"[(s + 1) // 2]}', s * (y - 0.04), 1.05, 0.13, at=(x, 0), way=s, seed=50 + i + s, axis='y', mat='silver')
+            S(f'pin{i}{"lr"[(s + 1) // 2]} = revolve([(0,-1),(1.12,-1),(1.12,0.05),(1.02,0.13),(0.7,0.18),(0,0.2)], segs=36) | rot({-90 * s},0,0) | move({x},{s * y:.3f},0) | mat("silver")')
     return finished(S.build(preview=preview, view=view, keep=keep), b, handle=70, bolster=38), b, g
 
 
