@@ -149,6 +149,22 @@ class Solids:
         return out
 
 
+def shade(v, n, tri):
+    """Normals weighted by the area and the angle of the faces round a corner. Marmor counts every face alike, so one sliver left by a cut bends the light over
+    the whole flat side it touches; weighted, slivers have no say, flats stay flat and the bevels between them carry the turn. Where shading breaks stays as it is."""
+    a, b, c = (v[tri[:, i]] for i in range(3))
+    x = np.cross(b - a, c - a)
+    e = [b - a, c - b, a - c]
+    long = [np.linalg.norm(q, axis=1).clip(1e-12) for q in e]
+    out = np.zeros_like(n)
+    for i in range(3):
+        np.add.at(out, tri[:, i], x * np.arccos(np.clip(-(e[i] * e[i - 1]).sum(1) / (long[i] * long[i - 1]), -1, 1))[:, None])
+    size = np.linalg.norm(out, axis=1)
+    new = out / np.maximum(size, 1e-30)[:, None]
+    good = (size > 1e-14) & ((new * n).sum(1) > 0.5)                             # nothing but slivers round a corner: what Marmor said
+    return np.where(good[:, None], new, n)
+
+
 def read(path):
     """Parts of a .glb Marmor wrote: metres, turned back into the script's frame (z up)."""
     b = open(path, 'rb').read()
@@ -164,19 +180,36 @@ def read(path):
             raise SystemExit('marmor.read: interleaved buffers are not handled')
         return np.frombuffer(raw, t, a['count'] * w, v.get('byteOffset', 0) + a.get('byteOffset', 0)).reshape(a['count'], w)
 
+    def stand(nd):                                                              # the node's own matrix
+        if 'matrix' in nd:
+            return np.asarray(nd['matrix'], float).reshape(4, 4).T
+        A, (x, y, z, w) = np.eye(4), nd.get('rotation', (0, 0, 0, 1))
+        A[:3, :3] = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                              [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]) * np.asarray(nd.get('scale', (1, 1, 1)), float)
+        A[:3, 3] = nd.get('translation', (0, 0, 0))
+        return A
+
+    up = {c: i for i, nd in enumerate(g['nodes']) for c in nd.get('children', ())}
+    def place(i):
+        A = stand(g['nodes'][i])
+        return place(up[i]) @ A if i in up else A
+
     out = {}
-    for nd in g['nodes']:
+    for at, nd in enumerate(g['nodes']):
         if 'mesh' not in nd:
             continue
-        if any(q in nd for q in ('matrix', 'rotation', 'scale')):
-            raise SystemExit(f'marmor.read: node {nd["name"]} carries a transform that is not handled')
+        A = place(at)
+        if np.linalg.det(A[:3, :3]) <= 0:
+            raise SystemExit(f'marmor.read: node {nd["name"]} is mirrored or flattened by its transform')
         v, n, t, lab, base = [], [], [], [], 0
         for p in g['meshes'][nd['mesh']]['primitives']:
             x, m, i = (acc(j) for j in (p['attributes']['POSITION'], p['attributes']['NORMAL'], p['indices']))
             v.append(x); n.append(m); t.append(i.reshape(-1, 3).astype(int) + base)
             lab += [g['materials'][p['material']].get('name', '') if 'material' in p else ''] * (len(i) // 3)
             base += len(x)
-        v, n = np.concatenate(v).astype(float) + np.asarray(nd.get('translation', (0, 0, 0)), float), np.concatenate(n).astype(float)
+        v, n = np.concatenate(v).astype(float) @ A[:3, :3].T + A[:3, 3], np.concatenate(n).astype(float) @ np.linalg.inv(A[:3, :3])
+        n /= np.linalg.norm(n, axis=1, keepdims=True).clip(1e-12)
+        n = shade(v, n, np.concatenate(t))
         back = lambda a: np.stack([a[:, 0], -a[:, 2], a[:, 1]], 1)              # glTF (x, z, -y) of the script's frame
         out[nd['name']] = Solid(nd['name'], back(v), back(n), np.concatenate(t), np.array(lab))
     return out

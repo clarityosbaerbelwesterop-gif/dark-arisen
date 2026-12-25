@@ -95,21 +95,23 @@ def visible(parts, moving=(), samples=24, reach=2.5):
     return out
 
 
-def simplify(v, tri, error, n, turn, prune=False):
+def simplify(v, tri, error, n, turn, prune=False, uv=None, slip=0.001):
     """Fewer triangles over the same vertices, seams kept: the surface may stray by `error` metres and its shading by `turn` radians. prune: pieces smaller
-    than the error go altogether."""
+    than the error go altogether. uv: with the maps kept, `slip` bounds how far a point slides on them (a weight found by trial: the library counts it mildly);
+    without it a long triangle leaves a bent chart and shows its neighbours."""
     import ctypes as C
     from meshoptimizer._loader import lib
     f = lib.meshopt_simplifyWithAttributes                                      # called here directly: the package's own wrapper passes the error wrongly
     f.restype = C.c_size_t
     f.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_size_t, C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_float,
                   C.c_uint, C.c_void_p]
-    i, p, a = np.ascontiguousarray(tri, np.uint32).ravel(), np.ascontiguousarray(v, np.float32), np.ascontiguousarray(n, np.float32)
-    w = np.full(3, error / float((p.max(0) - p.min(0)).max()) / turn, np.float32)     # the library weighs the normals against the thing's length
+    i, p, a = np.ascontiguousarray(tri, np.uint32).ravel(), np.ascontiguousarray(v, np.float32), np.ascontiguousarray(n if uv is None else np.concatenate([n, uv], 1), np.float32)
+    k = a.shape[1]
+    w = np.array([1 / turn] * 3 + [1 / slip] * (k - 3), np.float32) * np.float32(error / float((p.max(0) - p.min(0)).max()))     # the library weighs them against the thing's length
     out = np.zeros_like(i)
     at = lambda x: x.ctypes.data_as(C.c_void_p)
     ABSOLUTE, PRUNE = 4, 8
-    m = f(at(out), at(i), len(i), at(p), len(p), 12, at(a), 12, at(w), 3, None, 36, error, ABSOLUTE | (PRUNE if prune else 0), None)
+    m = f(at(out), at(i), len(i), at(p), len(p), 12, at(a), 4 * k, at(w), k, None, 36, error, ABSOLUTE | (PRUNE if prune else 0), None)
     return out[:m].reshape(-1, 3).astype(int)
 
 
@@ -227,6 +229,7 @@ class Atlas:
         self.names = list(parts)
         v, n, t, self.part, self.label, base = [], [], [], [], [], 0
         self.thick = np.array([p.thick for p in parts.values()])
+        self.crease = np.array([getattr(p, 'crease', 48) for p in parts.values()], float)      # degrees at which the far skins still break a part's shading
         for i, p in enumerate(parts.values()):
             v.append(p.v); n.append(p.n); t.append(p.tri + base)
             self.part += [i] * len(p.tri)
@@ -234,10 +237,6 @@ class Atlas:
             base += len(p.v)
         v, n, t = np.concatenate(v), np.concatenate(n), np.concatenate(t)
         self.part, self.label = np.array(self.part), np.array(self.label)
-        a = xatlas.Atlas()
-        co, po = xatlas.ChartOptions(), xatlas.PackOptions()
-        co.max_cost, co.normal_deviation_weight, co.roundness_weight, co.straightness_weight, co.normal_seam_weight = 3.0, 1.2, 0.05, 4.0, 1.0
-        po.resolution, po.padding, po.bilinear, po.rotate_charts = size, pad, True, True
         scale = np.ones(len(v))                                                  # more texels where the eye goes: xatlas shares them out by surface
         owner = np.zeros(len(v), int)
         owner[t] = self.part[:, None]
@@ -245,6 +244,13 @@ class Atlas:
             if k not in self.names:
                 raise SystemExit(f'hard.Atlas: density for {k!r}, which is not a part of {name}: {", ".join(self.names)}')
             scale[owner == self.names.index(k)] = f
+        fair = math.sqrt(np.linalg.norm(np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]]), axis=1).sum() / 2 / 0.62) / size     # metres per texel if the sheet were well filled
+        src, t, cuts = self._shorter(v, t, 0.80 * size * fair)
+        v, n, scale, owner = v[src], n[src], scale[src], owner[src]
+        a = xatlas.Atlas()
+        co, po = xatlas.ChartOptions(), xatlas.PackOptions()
+        co.max_cost, co.normal_deviation_weight, co.roundness_weight, co.straightness_weight, co.normal_seam_weight = 3.0, 1.2, 0.05, 4.0, 1.0
+        po.resolution, po.padding, po.bilinear, po.rotate_charts = size, pad, True, True
         a.add_mesh((v * 1000 * scale[:, None]).astype(np.float32), t.astype(np.uint32), n.astype(np.float32))
         a.generate(co, po)
         m, tri, uv = a[0]
@@ -258,36 +264,86 @@ class Atlas:
             self.uv[:, 0] = 1 - self.uv[:, 0]
         px = np.stack([self.uv[:, 0] * size, (1 - self.uv[:, 1]) * size], 1)[self.tri]
         ids, bary = jit.raster(px.astype(np.float64), size, size)
+        thin = self._slivers(px, ids, bary)
         self.on = ids >= 0
-        self.ids = ids[self.on]
+        self.ids, self.thin = ids[self.on], thin[self.on]
         g = lambda x: jit.interp(self.ids, bary[self.on], self.tri, np.ascontiguousarray(x, np.float32))
         self.p, self.nn = g(self.v * 1000), unit(g(self.n))
         area = np.linalg.norm(np.cross(self.v[self.tri[:, 1]] - self.v[self.tri[:, 0]], self.v[self.tri[:, 2]] - self.v[self.tri[:, 0]]), axis=1).sum() / 2 * 1e6
         self.mm = math.sqrt(area / max(1, len(self.ids)))
-        self.n_ = None
+        self.lean = None
         self.ao = np.ones(len(self.ids), np.float32)
         self.ridge = self.hollow = self.ridge2 = self.hollow2 = np.zeros(len(self.ids), np.float32)
-        print(f'ATLAS {name}: {len(self.tri)} tris, {a.chart_count} charts, {self.on.mean() * 100:.0f} % of {size} px used, {self.mm:.2f} mm per texel')
+        print(f'ATLAS {name}: {len(self.tri)} tris, {a.chart_count} charts, {self.on.mean() * 100:.0f} % of {size} px used, {self.mm:.2f} mm per texel' + (f'; {cuts} seams across long parts' if cuts else ''))
+
+    @staticmethod
+    def _slivers(px, ids, bary):
+        """Texels for the triangles that are so narrow that no texel's centre lies in them: a chart made of such would show the empty sheet, a black hairline on the
+        thing. Fills ids and bary in place; returns which texels these are."""
+        thin, n = np.zeros(ids.shape, bool), len(px)
+        none = np.nonzero(np.bincount(ids[ids >= 0], minlength=n) == 0)[0]
+        if not len(none):
+            return thin
+        P, at = px[none], np.arange(len(none))
+        L = np.linalg.norm(P - np.roll(P, -1, 1), axis=2)
+        e, k = L.argmax(1), np.ceil(L.max(1) / 0.5).astype(int) + 1
+        i = np.repeat(at, k)
+        t = (np.arange(k.sum()) - np.repeat(np.cumsum(k) - k, k)) / np.maximum(np.repeat(k, k) - 1, 1)
+        w = np.zeros((len(i), 3))
+        w[np.arange(len(i)), e[i]], w[np.arange(len(i)), (e[i] + 1) % 3] = 1 - t, t
+        x, y = np.floor((P[i] * w[..., None]).sum(1)).astype(int).clip(0, ids.shape[0] - 1).T
+        free = np.nonzero(ids[y, x] < 0)[0]
+        ids[y[free], x[free]], bary[y[free], x[free]], thin[y[free], x[free]] = none[i[free]], w[free, :2], True
+        return thin
+
+    def _shorter(self, v, t, most):
+        """Seams across every part longer than `most` metres, so that a blade lies on the sheet in lengths and does not shrink everything to fit in one piece. The
+        corners along a seam are doubled with the same normals: it cannot be seen. Returns which corner each new one was, the triangles, how many seams."""
+        cuts, src, t = 0, np.arange(len(v)), t.copy()
+        for i in range(len(self.names)):
+            on = np.nonzero(self.part == i)[0]
+            if not len(on):
+                continue
+            c = v[t[on]].mean(1)
+            ax = np.linalg.svd(c[:: max(1, len(c) // 4000)] - c.mean(0), full_matrices=False)[2][0]
+            x = v[np.unique(t[on])] @ ax
+            k = math.ceil((x.max() - x.min()) / most)
+            if k < 2:
+                continue
+            slab = np.clip(((c @ ax - x.min()) / (x.max() - x.min()) * k).astype(int), 0, k - 1)
+            key, back = np.unique(np.stack([t[on].ravel(), np.repeat(slab, 3)], 1), axis=0, return_inverse=True)
+            t[on] = back.reshape(-1, 3) + len(src)
+            src = np.concatenate([src, key[:, 0]])
+            cuts += k - 1
+        use, back = np.unique(t, return_inverse=True)
+        return src[use], back.reshape(-1, 3), cuts
 
     # ---------------------------------------------- what the geometry says
     def mesh(self, name, level=None):
-        """The thing, or one of its levels of detail, as a Blender object without a material."""
+        """The thing, or one of its levels of detail, as a Blender object without a material. Every triangle has corners of its own: Blender stores given normals
+        relative to the fan of faces round a vertex, and in a fan with slivers it loses them (up to 90 degrees off, wedges of light in the picture, not in the file)."""
         v, n, at, tri = (self.v, self.n, self.uv, self.tri) if level is None else self.levels[level]
+        c = tri.ravel()
         me = bpy.data.meshes.new(name)
-        me.from_pydata(v.tolist(), [], tri.tolist())
+        me.from_pydata(v[c].tolist(), [], np.arange(len(c)).reshape(-1, 3).tolist())
         uv = me.uv_layers.new(name='UVMap')
-        uv.data.foreach_set('uv', at[tri].astype(np.float32).ravel())
+        uv.data.foreach_set('uv', at[c].astype(np.float32).ravel())
         me.polygons.foreach_set('use_smooth', np.ones(len(tri), bool))
-        me.normals_split_custom_set_from_vertices(n.tolist())
+        me.normals_split_custom_set_from_vertices(n[c].tolist())
         return F.link(bpy.data.objects.new(name, me))
 
     def occlude(self, reach=0.03, samples=32):
         """Ambient occlusion of the whole thing, baked by Cycles."""
         ob = self.mesh('_ao')
-        a = _bake_ao(ob, self.size // 2, reach, samples, 6)[:, :, :1].copy()
+        a = _bake_ao(ob, self.size, reach, samples, 6)[:, :, :1].copy()              # a smaller bake misses the smallest charts: they come out black
         bpy.data.objects.remove(ob)
         yy, xx = np.nonzero(self.on)
         self.ao = np.clip(jit.sample(np.ascontiguousarray(a), (xx + 0.5) / self.size, (yy + 0.5) / self.size)[:, 0], 0, 1)
+        if self.thin.any():                                                     # the bake does not reach those either: they take the light of what lies beside them
+            full = np.nonzero(~self.thin)[0]
+            d, i = cKDTree(self.p[full]).query(self.p[self.thin], 4, workers=-1)
+            k = (self.nn[full[i]] * self.nn[self.thin][:, None]).sum(-1).clip(0.02) ** 4 / (d + 0.05)
+            self.ao[self.thin] = (self.ao[full[i]] * k).sum(1) / k.sum(1)
         return self
 
     def edges(self, fine=0.9, wide=3.5):
@@ -378,8 +434,10 @@ class Atlas:
             oa, ob = np.roll(self.on, -1, axis), np.roll(self.on, 1, axis)
             num = np.where(oa, a, H) - np.where(ob, b, H)
             return num / np.maximum(oa.astype(np.float32) + ob, 1) / self.mm
-        gx, gy = slope(1), -slope(0)
-        n = unit(np.stack([-gx, -gy, np.ones_like(gx)], -1))[self.on]
+        gx, gy = slope(1)[self.on], -slope(0)[self.on]
+        if self.lean is not None:                                               # and what the simplified corners' shading lacks of the full form
+            gx, gy = gx - self.lean[:, 0], gy - self.lean[:, 1]
+        n = unit(np.stack([-gx, -gy, np.ones_like(gx)], -1))
         return self.image((n * 0.5 + 0.5).astype(np.float32), (0.5, 0.5, 1.0))
 
     def save(self, folder, stem, quality=92):
@@ -404,11 +462,13 @@ class Atlas:
         if lost:
             raise SystemExit(f'hard.lods: fine names no part of {self.name}: {", ".join(lost)}')
         out, note, self.far_maps = [], [], []
+        self.lean = self.low = None                                             # what the last call of _shade left over belongs to other triangles
         for k in range(near):
             err = ext * (first * 2 ** (k - 1) if k else first * 0.06)
-            t = np.concatenate([simplify(self.v, self.tri[self.part == i], min(err, 0.2 * h), self.n, (0.05, 0.22, 0.35, 0.5)[k]) for i, h in enumerate(self.thick) if (self.part == i).any()])
-            out.append((self.v, self.n, self.uv, t))
-            note.append(f'{len(t)} ({err * 1000:.2f} mm)')
+            t = np.concatenate([simplify(self.v, self.tri[self.part == i], min(err, 0.2 * h), self.n, (0.05, 0.22, 0.35, 0.5)[k], uv=self.uv, slip=0.02 / self.size) for i, h in enumerate(self.thick) if (self.part == i).any()])
+            n, off = self._shade(t, keep=k == 0)
+            out.append((self.v, n, self.uv, t))
+            note.append(f'{len(t)} ({err * 1000:.2f} mm, shading off by {off:.1f} degrees)')
         for j in range(far):
             err = ext * first * 2 ** (near + j - 1)
             v, n, uv, t, maps, charts = self._far(err, 0.2 + 0.15 * j, far_size >> j, fine)
@@ -419,10 +479,52 @@ class Atlas:
         self.levels, self.near = out, near
         return out
 
+    def _shade(self, tri, keep=False):
+        """Corner normals for a simplified level, so that across its larger triangles it shades as the full form does: the best fit over all texels. With the
+        full form's own normals one bent corner throws a wedge of light over a whole flat side. keep: remember what is still missing, for the normal map; the next
+        levels wear the same map, so they aim at the shading that level had without it. Corners that were one before the sheet was cut up stay one: no seam shows.
+        Returns the normals and the shading's error in degrees that 99 % of the texels stay under."""
+        from scipy.sparse import coo_matrix, diags
+        from scipy.sparse.linalg import cg
+        px = np.stack([self.uv[:, 0] * self.size, (1 - self.uv[:, 1]) * self.size], 1)
+        ids, bary = jit.raster(px[tri].astype(np.float64), self.size, self.size)
+        ids, bary = ids[self.on], bary[self.on]
+        on = np.nonzero(ids >= 0)[0]
+        c, w = tri[ids[on]], bary[on].astype(float)
+        if w.shape[1] == 2:
+            w = np.concatenate([w, 1 - w.sum(1, keepdims=True)], 1)
+        goal = self.nn if keep or self.low is None else self.low
+        _, first, one = np.unique(np.concatenate([np.round(self.v * 1e7), np.round(self.n * 1e4)], 1).astype(np.int64), axis=0, return_index=True, return_inverse=True)
+        one, own = one.ravel(), self.n[first].astype(float)
+        A = coo_matrix((w.ravel(), (np.repeat(np.arange(len(on)), 3), one[c].ravel())), (len(on), len(own))).tocsr()
+        G = (A.T @ A).tocsr()
+        hold = 0.02 * G.diagonal() + 0.05                                        # a corner that covers next to nothing keeps the form's own normal
+        L, b = G + diags(hold), A.T @ goal[on].astype(float) + hold[:, None] * own
+        n = np.stack([cg(L, b[:, i], own[:, i], rtol=1e-5, maxiter=300)[0] for i in range(3)], 1)
+        bad = (unit(n) * own).sum(1) < 0.2                                       # never turned over
+        n = np.where(bad[:, None], own, unit(n))
+        low, n = unit(A @ n), n[one]
+        if keep:
+            self.low = self.nn.copy()
+            self.low[on] = low
+            self.lean = np.zeros((len(self.ids), 2), np.float32)
+            P, Q = self.v[tri], self.uv[tri]
+            e1, e2, d1, d2 = P[:, 1] - P[:, 0], P[:, 2] - P[:, 0], Q[:, 1] - Q[:, 0], Q[:, 2] - Q[:, 0]
+            det = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+            s = np.where(det < 0, -1.0, 1.0)[:, None]
+            tu, tv = unit((e1 * d2[:, 1:] - e2 * d1[:, 1:]) * s)[ids[on]], unit((e2 * d1[:, :1] - e1 * d2[:, :1]) * s)[ids[on]]
+            tu = unit(tu - low * (tu * low).sum(1, keepdims=True))
+            tv = tv - low * (tv * low).sum(1, keepdims=True)
+            tv = unit(tv - tu * (tv * tu).sum(1, keepdims=True))
+            q = self.nn[on]
+            up = np.maximum((q * low).sum(1), 0.25)
+            self.lean[on] = np.clip(np.stack([(q * tu).sum(1) / up, (q * tv).sum(1) / up], 1), -1.2, 1.2)
+        return n, float(np.degrees(np.percentile(np.arccos(np.clip((low * goal[on]).sum(1), -1, 1)), 99)))
+
     def _far(self, err, share, size, fine):
         """One far level: its own skin, charts and maps, with the look of what lies under it."""
         import xatlas
-        V, T, base = [], [], 0
+        V, T, B, base = [], [], [], 0
         for i, h in enumerate(self.thick):                                      # every part by itself: what only touches must not be sewn together
             t = self.tri[self.part == i]
             if not len(t) or self.names[i] in fine:
@@ -436,11 +538,12 @@ class Atlas:
             t = simplify(v, t, min(err, share * h), unit(n), 0.6, True)
             if not len(t):
                 continue
-            g, n, t = _creased(v, t, 48)
+            g, n, t = _creased(v, t, self.crease[i])
             V.append((v[g], n))
+            B.append(np.full(len(g), math.cos(math.radians(1.18 * self.crease[i]))))
             T.append(t + base)
             base += len(g)
-        v, n, t = np.concatenate([a for a, _ in V]), np.concatenate([b for _, b in V]), np.concatenate(T)
+        v, n, t, near = np.concatenate([a for a, _ in V]), np.concatenate([b for _, b in V]), np.concatenate(T), np.concatenate(B)
         a, co, po = xatlas.Atlas(), xatlas.ChartOptions(), xatlas.PackOptions()
         co.max_cost, co.normal_deviation_weight, co.roundness_weight, co.straightness_weight, co.normal_seam_weight = 30.0, 0.35, 0.01, 1.0, 0.0
         po.resolution, po.padding, po.bilinear, po.rotate_charts = size, 2, True, True
@@ -449,7 +552,7 @@ class Atlas:
         if a.atlas_count != 1:
             raise SystemExit(f'hard.lods: a far skin of {self.name} does not fit into {size} px')
         m, t, uv = a[0]
-        v, n, t, uv = v[m], n[m], t.astype(int), uv.astype(float)
+        v, n, t, uv, near = v[m], n[m], t.astype(int), uv.astype(float), near[m]
         some = np.arange(0, len(self.p), 5)                                     # every far texel and corner takes the mean of what lies under it on the thing itself
         tree = cKDTree(self.p[some])
         def under(p, m, k):
@@ -457,7 +560,7 @@ class Atlas:
             w = some[w]
             return w, (self.nn[w] * m[:, None]).sum(-1).clip(0.03) ** 2 / (d + 0.3)
         w, k = under(v * 1000, n, 24)
-        n = unit(n * 0.15 + (self.nn[w] * (k * ((self.nn[w] * n[:, None]).sum(-1) > 0.55))[..., None]).sum(1) / k.sum(1)[:, None])
+        n = unit(n * 0.15 + (self.nn[w] * (k * ((self.nn[w] * n[:, None]).sum(-1) > near[:, None]))[..., None]).sum(1) / k.sum(1)[:, None])
         ids, bary = jit.raster((np.stack([uv[:, 0], 1 - uv[:, 1]], 1) * size)[t].astype(np.float64), size, size)
         on = ids >= 0
         g = lambda x: jit.interp(ids[on], bary[on], t, np.ascontiguousarray(x, np.float32))

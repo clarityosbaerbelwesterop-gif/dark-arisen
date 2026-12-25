@@ -1,0 +1,981 @@
+"""Guns: the imperial soldier's musket, the blunderbuss, the officer's flare pistol, the six-shot revolver and the ship's hand cannon
+(docs/design/physics/combat_physics.md 10.5, docs/design/mechanics/weapon_wheel.md 3.4, docs/design/bosses/red_lieutenant_kota_api.md).
+
+Script frame of a firearm, millimetres: x along the barrel to the muzzle with 0 at the breech and z = 0 on the axis of the bore, z up, the lock on -y (right).
+
+What others can use:
+  Gunstock        a pieces.Stock whose surface can be carved (flutes, hollows) and whose end is rounded
+  flint_lock      a full sized flint lock from a table of measures: plate, pan with its bridle, steel, feather spring, swan-necked or ringed cock, flint
+  guard           a trigger guard let into the belly of a stock; swivel: a sling loop on its two eyes; barrel: a tube turned on the lathe with a real bore
+  numerals        numbers as cut strokes for hard.engraved()
+  sooted, handled, ...   painters laid over a painter of hard.py: powder at a vent or a muzzle, wood and steel polished where hands lie"""
+import math
+
+import numpy as np
+from scipy.spatial import ConvexHull
+
+import hard as H
+import marmor as M
+from marmor import curve, pts
+from pieces import Stock, along, bar, bead, ease, inset, screw, scroll, side_plate, strip, table, turned, unit   # noqa: F401
+
+
+# ------------------------------------------------------------------ pieces
+
+class Gunstock(Stock):
+    """A Stock whose surface is carved: carve(points) moves points of the plain body (flutes beside a comb, a hollow for the thumb), and whose end is rounded over the
+    last `round_` mm. Everything asked of it (rings, point, under, top) lies on the carved wood."""
+
+    def __init__(self, rows, n=56, carve=None, round_=0.0):
+        super().__init__(rows, n)
+        self.carve, self.round = carve or (lambda P: P), round_
+
+    def _in(self, s):
+        """How far the rounded end draws the outline in at s."""
+        if not self.round:
+            return np.zeros_like(np.asarray(s, float))
+        d = np.clip(np.asarray(s, float) - (self.span[1] - self.round), 0, self.round)
+        return self.round - np.sqrt(np.maximum(self.round ** 2 - d ** 2, 0.02))
+
+    def rings(self, s, grow=0.0):
+        s = np.asarray(s, float)
+        return self.carve(super().rings(s, grow - self._in(s)))
+
+    def point(self, s, t, grow=0.0):
+        s, t = np.broadcast_arrays(np.asarray(s, float), np.asarray(t, float))
+        C, U, hu, hd, w, pu, pd = self.at(s.ravel())
+        g = (np.broadcast_to(grow, s.shape) - self._in(s)).ravel()
+        c, q = np.cos(t.ravel()), np.sin(t.ravel())
+        p = np.where(q >= 0, pu, pd)
+        y = np.sign(c) * np.abs(c) ** (2 / p) * (w + g)
+        h = np.sign(q) * np.abs(q) ** (2 / p) * (np.where(q >= 0, hu, hd) + g)
+        return self.carve(C + np.stack([0 * y, y, 0 * y], -1) + U * h[:, None]).reshape(s.shape + (3,))
+
+    def spine(self, s0, s1, step):
+        return np.linspace(s0, s1, max(2, int(round(abs(s1 - s0) / step)) + 1))
+
+    def tilt(self, p, u):
+        """Degrees about y that lay a flat thing on the wood where its outward direction is u."""
+        return math.degrees(math.atan2(-u[0], u[2]))
+
+
+def groove(a, b, deep, wide, fade=1.6):
+    """A carver for Gunstock: a flute on both sides along the line from a to b (x, z), deep mm at a and running out at b, wide: its half width at a and at b."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    d = b - a
+    L = np.linalg.norm(d)
+    d = d / L
+    def f(P):
+        q = P[..., [0, 2]] - a
+        u, v = q @ d / L, q @ np.array([-d[1], d[0]])
+        w = wide[0] + (wide[1] - wide[0]) * np.clip(u, 0, 1)
+        k = deep * np.clip(1 - np.clip(u, 0, 1), 0, 1) ** fade * np.exp(-(v / w) ** 2) * ease(-0.16, 0.06, u)
+        out = P.copy()
+        out[..., 1] = np.sign(P[..., 1]) * np.maximum(np.abs(P[..., 1]) - k * np.clip(np.abs(P[..., 1]) / 5, 0, 1), np.minimum(np.abs(P[..., 1]), 1.5))
+        return out
+    return f
+
+
+def even(outline, step, corner=1.4):
+    """A closed outline resampled at even steps. Its corners (where it turns by more than 35 degrees) are broken to an arc of radius `corner`, less where the shape is
+    pointed, so that a rim can be rounded along them without folding."""
+    o = np.asarray(outline, float)
+    o = o[np.linalg.norm(o - np.roll(o, 1, 0), axis=1) > 1e-6]
+    f, g = unit(o - np.roll(o, 1, 0)), unit(np.roll(o, -1, 0) - o)
+    ang = np.arccos(np.clip((f * g).sum(1), -1, 1))
+    k = np.nonzero(ang > math.radians(35))[0]
+    if not len(k):
+        q = np.concatenate([o, o[:1]])
+        L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
+        t = np.linspace(0, L[-1], max(8, int(round(L[-1] / step))) + 1)[:-1]
+        return np.stack([np.interp(t, L, q[:, 0]), np.interp(t, L, q[:, 1])], 1)
+    runs = []
+    for i, a in enumerate(k):                                                   # the runs between the corners
+        b = k[(i + 1) % len(k)]
+        q = o[np.arange(a, b + 1 if b > a else b + 1 + len(o)) % len(o)]
+        runs.append((q, np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]))
+    at = lambda q, L, t: np.stack([np.interp(t, L, q[:, 0]), np.interp(t, L, q[:, 1])], 1)
+    cut = []
+    for i, a in enumerate(k):                                                   # how far from each corner its arc begins
+        half = (math.pi - ang[a]) / 2
+        cut.append(min(corner / math.tan(max(half, 0.05)), 3.0 * corner, 0.42 * runs[i][1][-1], 0.42 * runs[i - 1][1][-1]))
+    out = []
+    for i, (q, L) in enumerate(runs):
+        c0, c1 = cut[i], cut[(i + 1) % len(k)]
+        m = max(1, int(round((L[-1] - c0 - c1) / step)))
+        out.append(at(q, L, np.linspace(c0, L[-1] - c1, m + 1)))
+        a, c, b = out[-1][-1], q[-1], at(*runs[(i + 1) % len(k)], np.array([c1]))[0]
+        w = np.linspace(0, 1, 2 + max(1, int(round(math.degrees(ang[k[(i + 1) % len(k)]]) / 24))))[1:-1, None]
+        out.append(((1 - w) ** 2 * a + 2 * w * (1 - w) * c * 0.94 + 2 * w * (1 - w) * 0.03 * (a + b) + w ** 2 * b))
+    return np.concatenate(out)
+
+
+def _inward(o):
+    a, b = unit(o - np.roll(o, 1, 0)), unit(np.roll(o, -1, 0) - o)
+    s = 1.0 if (o[:, 0] * np.roll(o[:, 1], -1) - np.roll(o[:, 0], -1) * o[:, 1]).sum() > 0 else -1.0
+    return unit(np.stack([-(a + b)[:, 1], (a + b)[:, 0]], 1)) * s
+
+
+def _room(o, n, most):
+    """How far each point of an outline can go inwards (up to `most`) and still have the point it came from as the nearest of the whole outline: up to there no two paths cross."""
+    P, e = o, np.roll(o, -1, 0) - o
+    ee = np.maximum((e * e).sum(1), 1e-12)
+    out, free = np.zeros(len(o)), np.ones(len(o), bool)
+    for d in np.linspace(0, most, 25)[1:]:
+        q = o + n * d
+        t = np.clip(((q[:, None] - P[None]) * e[None]).sum(-1) / ee, 0, 1)
+        far = np.linalg.norm(q[:, None] - (P[None] + t[..., None] * e[None]), axis=-1).min(1)
+        free &= far >= d * 0.985 - 0.004
+        out[free] = d
+    r = out * 0.86
+    m = np.min([np.roll(r, k) for k in range(-2, 3)], 0)
+    return np.maximum(np.minimum(r, np.mean([np.roll(m, k) for k in range(-2, 3)], 0)), 0.02)
+
+
+def shrunk(o, d, room=None):
+    """The outline o drawn in by d mm (out by -d) with the same points, for solids whose rims are rounded; it stops short where the shape is too narrow for it."""
+    n = _inward(o)
+    if d <= 0:
+        return o + n * d
+    return o + n * np.minimum(d, _room(o, n, d) if room is None else room)[:, None]
+
+
+def loops(o, lo, hi, r, segs=3):
+    """[(height, outline)] of a plate between lo and hi whose rims are rounded by r (one number, or one for each side): where the outline is too narrow for r, less."""
+    a, b = (r, r) if np.isscalar(r) else r
+    n = _inward(o)
+    out = []
+    for q, first in ((a, True), (b, False)):
+        room = _room(o, n, q) / q if q else np.zeros(len(o))
+        t = np.radians(np.linspace(0, 90, segs + 1)) if q else np.zeros(1)
+        part = [((lo + q * (1 - math.sin(v))) if first else (hi - q * (1 - math.sin(v))), o + n * (room * q * (1 - math.cos(v)))[:, None]) for v in t]
+        out += part[::-1] if first else part
+    return out
+
+
+def slab(S, name, outline, lo, hi, r, step=1.2, segs=3, holes=(), hole_r=None, mat=None, side=-1, more='', bulge=None):
+    """A plate cut to a closed outline (x, z), standing from |y| = lo to hi on one side of the gun, its rims truly rounded with radius r however tight the outline is.
+    holes: outlines cut through it, their rims rounded with hole_r. bulge: (mm, x, z) gives its outer face a crown that falls away from a point."""
+    o = even(outline, step)
+    base = np.concatenate([o[:, :1], o[:, 1:]], 1)
+    L = [np.stack([q[:, 0], np.full(len(q), side * h), q[:, 1]], 1) for h, q in loops(base, lo, hi, r, segs)]
+    if bulge:
+        far = np.linalg.norm(base - np.asarray(bulge[1:]), axis=1).max()
+        for q in L:
+            w = np.clip((np.abs(q[:, 1]) - lo) / (hi - lo), 0, 1)
+            q[:, 1] += side * bulge[0] * w * (1 - np.linalg.norm(q[:, [0, 2]] - np.asarray(bulge[1:]), axis=1) / far)
+    S.skin(f'_{name}', np.array(L))
+    cut = ''
+    for i, h in enumerate(holes):
+        h = even(h, step)
+        q = hole_r if hole_r is not None else (r if np.isscalar(r) else r[1]) * 0.6
+        t = np.radians(np.linspace(0, 66, segs + 1))[::-1]
+        rows = [(lo - 1.5, q * (1 - math.cos(t[0])))] + [(lo + q * (math.sin(t[0]) - math.sin(v)), q * (1 - math.cos(v))) for v in t]
+        rows += [(lo + hi - z, d) for z, d in rows[::-1]]
+        S.skin(f'_{name}_hole{i}', np.array([np.stack([g[:, 0], np.full(len(g), side * z), g[:, 1]], 1) for z, d in rows for g in [shrunk(h, -d)]]))
+        cut += f' | cut(_{name}_hole{i})'
+    S(f'{name} = _{name}{cut}{more}' + (f' | mat("{mat}")' if mat else ''))
+
+
+def barrel(S, name, profile, bore, deep, segs=48, mat='barrel', more='', throat=0.4):
+    """A gun barrel turned about the x axis: profile (x, r) from breech to muzzle; bore: its radius, or (x, r) from the muzzle inwards; deep: how far the hole goes in."""
+    q = np.asarray(profile, float)
+    L = q[-1, 0]
+    hole = [(L, bore + throat), (L - throat * 1.2, bore), (L - deep, bore), (L - deep - bore * 0.6, 0)] if np.isscalar(bore) else [tuple(b) for b in bore] + [(L - deep, bore[-1][1]), (L - deep - bore[-1][1] * 0.6, 0)]
+    turned(S, name, np.concatenate([[(q[0, 0], 0)], q, hole]), segs=segs, mat=mat, more=more)
+
+
+def inlay(S, name, k, rows, proud=0.45, deep=1.5, belly=False, step=2.5, m=11, rim=0.9, mat='brass', more=''):
+    """A plate let into a stock along its back (or its belly) that follows the curve of the wood: rows: [(s, half width)] from tip to tip; its rim is rounded and lies
+    just under the surface."""
+    r = np.asarray(rows, float)
+    s = [r[0, 0]]
+    for a, b in zip(r[:-1, 0], r[1:, 0]):
+        s += list(np.linspace(a, b, max(2, int(math.ceil(abs(b - a) / step)) + 1))[1:])
+    s = np.array(s)
+    h = along(r, s)
+    v = np.sin(np.linspace(-1, 1, m) * math.pi / 2)
+    b = h[:, None] * v[None]
+    q = np.minimum(rim, 0.6 * h)[:, None]
+    fall = np.clip((np.abs(b) - (h[:, None] - q)) / q, 0, 1)
+    top = proud - (proud + 0.3) * (1 - np.sqrt(np.clip(1 - fall ** 2, 0, 1)))
+    _, _, _, _, w, pu, pd = k.at(s)
+    pw = pd if belly else pu
+    def on(g):
+        t = np.arccos(np.clip(np.sign(b) * (np.abs(b) / (w[:, None] + g)) ** (pw[:, None] / 2), -1, 1))
+        return k.point(np.broadcast_to(s[:, None], b.shape), -t if belly else t, np.broadcast_to(g, b.shape))
+    S.skin('_' + name, np.concatenate([on(top), on(np.full(b.shape, -deep))[:, ::-1]], 1))
+    S(f'{name} = _{name}{more}' + (f' | mat("{mat}")' if mat else ''))
+
+
+def butt_cap(S, name, k, rim, proud=0.5, thick=2.0, dish=0.0, n=56, mat='brass', more='', soft=0.8):
+    """A cup of metal over the end of a stock. rim: s of its edge, a number or a function of the angle round the stock (0 left, pi/2 top); dish: how far the middle of its
+    face lies in (a gentle hollow for the shoulder; negative: it bulges)."""
+    t = np.arange(n) / n * 2 * math.pi
+    r = np.array([rim(a) for a in t]) if callable(rim) else np.full(n, float(rim))
+    end = k.span[1]
+    q = k.round or 2.0
+    m = max(2, int((end - q - r.max()) / 14) + 1)
+    out_ = [k.point(r, t, -0.6), k.point(r + 0.05, t, proud - soft * 0.55), k.point(r + soft * 0.45, t, proud - soft * 0.12), k.point(r + soft, t, proud)]
+    out_ += [k.point(r + soft + (end - q - r - soft) * u, t, proud) for u in np.linspace(0, 1, m + 1)[1:]]
+    out_ += [k.point(np.full(n, end - q + q * math.sin(v)), t, proud) for v in np.linspace(0, math.pi / 2, 5)[1:]]
+    last, (C, U, *_) = out_[-1], k.at(np.array([end]))
+    c = last.mean(0)
+    face = unit(np.cross([0, 1.0, 0], U[0]))
+    face = face if face @ (c - k.at(np.array([k.span[0]]))[0][0]) > 0 else -face
+    out_ += [c + (last - c) * f - face * dish * (1 - f * f) for f in (0.86, 0.62, 0.36, 0.10)]
+    back = [k.point(r + 0.4, t, -thick), k.point(np.full(n, end - q - thick), t, -thick)]
+    back += [c + (back[-1] - back[-1].mean(0)) * 0.10 - face * (thick + max(dish, 0.0) + 0.5)]
+    S.skin('_' + name, np.array(back[::-1] + out_))
+    S(f'{name} = _{name}{more}' + (f' | mat("{mat}")' if mat else ''))
+
+
+def flat_pin(S, name, x, z, y, r=1.4, proud=0.25, mat='steel'):
+    """The two ends of a cross pin, filed nearly flush with the wood on both sides."""
+    dome = [(0, -2.5), (r, -2.5), (r, proud * 0.4), (r * 0.7, proud), (0, proud * 1.1)]
+    S(f'{name} = revolve({pts(dome)}, segs=14) | rot(90,0,0) | move({x:.3f},{-y:.3f},{z:.3f}) | add(revolve({pts(dome)}, segs=14) | rot(-90,0,0) | move({x:.3f},{y:.3f},{z:.3f})) | mat("{mat}")')
+
+
+def guard(S, k, front, back, bow, half, thick, mat='brass', name='guard', off=0.7, per=5, power=4.0, n=14):
+    """A trigger guard: straps let into the belly of the stock k along front (s from, to) and back (s from, to), and a bow through the (x, z) points between them.
+    half, thick: [(place, mm)]: half width and half thickness; the place is mm along the front strap (from its tip) up to its end, then 'b' + a share of the bow, then
+    'r' + mm along the rear strap."""
+    f0, f1 = (k.under(k.spine(*q, 3), off)[0][:, [0, 2]] for q in (front, back))
+    c = curve([tuple(f0[-1]), *bow, tuple(f1[0])], per)
+    path = np.concatenate([f0[:-1], c, f1[1:]])
+    L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
+    i0, i1 = L[len(f0) - 1], L[len(f0) + len(c) - 2]
+    w = np.linspace(0, L[-1], int(L[-1] / 2.4) + 1)
+    path = np.stack([np.interp(w, L, path[:, 0]), np.interp(w, L, path[:, 1])], 1)
+    for i in (i0, i1):                                                          # the folds between straps and bow are bent, not broken
+        m = np.exp(-((w - i) / 5.0) ** 2)[:, None]
+        for _ in range(5):
+            q = path.copy()
+            q[1:-1] = (path[:-2] + 2 * path[1:-1] + path[2:]) / 4
+            path = path + (q - path) * m
+    T = unit(np.gradient(path, axis=0))
+    P, N = np.stack([path[:, 0], 0 * w, path[:, 1]], 1), np.stack([-T[:, 1], 0 * w, T[:, 0]], 1)
+    def place(p):
+        return i0 + float(p[1:]) * (i1 - i0) if isinstance(p, str) and p[0] == 'b' else i1 + float(p[1:]) if isinstance(p, str) else float(p)
+    val = lambda rows: along([(place(a), b) for a, b in rows], np.clip(w, place(rows[0][0]), place(rows[-1][0])))
+    strip(S, name, P, N, val(half), val(thick), n, power, mat)
+    return dict(path=P, N=N, w=w, bow=(i0, i1))
+
+
+def filleted(points, radius, per=6):
+    """A line through points whose corners are rounded with a radius (one number, or one for every inner point)."""
+    P = np.asarray(points, float)
+    r = np.broadcast_to(radius, (len(P) - 2,))
+    out = [P[:1]]
+    for i in range(1, len(P) - 1):
+        a, b = P[i - 1] - P[i], P[i + 1] - P[i]
+        la, lb = np.linalg.norm(a), np.linalg.norm(b)
+        ang = math.acos(float(np.clip(a @ b / la / lb, -1, 1)))
+        if ang > math.radians(177):
+            out.append(P[i:i + 1])
+            continue
+        d = min(r[i - 1] / math.tan(ang / 2), 0.48 * la, 0.48 * lb)
+        q = d * math.tan(ang / 2)
+        m = unit(a / la + b / lb)
+        c = P[i] + m * math.hypot(d, q)
+        u, v = P[i] + a / la * d - c, P[i] + b / lb * d - c
+        w = math.acos(float(np.clip(u @ v / q / q, -1, 1)))
+        t = np.linspace(0, 1, per + 1)[:, None]
+        out.append(c + (np.sin((1 - t) * w) * u + np.sin(t * w) * v) / math.sin(w))
+    return np.concatenate(out + [P[-1:]])
+
+
+def swivel(S, name, at, wide, drop, width, r=2.0, lean=0.0, eye=4.6, mat='iron'):
+    """A sling loop on two eyes: at (x, z) of its screw; wide: |y| of the eyes; drop: how far the loop hangs; width: of the loop; lean: mm its foot hangs back."""
+    x, z = at
+    yy = wide + r * 0.75
+    h = width / 2
+    q = filleted([(yy, 0), (yy, -drop * 0.18), (h, -drop * 0.62), (h * 0.96, -drop), (0, -drop)], [drop * 0.35, drop * 0.30, min(h, drop) * 0.30], 5)
+    q = np.concatenate([q[:-1], [[h * 0.4, -drop * 1.012], [0, -drop * 1.02]]])
+    p = np.concatenate([q * [-1, 1], q[-2::-1]])
+    P = np.stack([x + lean * p[:, 1] / drop, p[:, 0], z + p[:, 1]], 1)
+    bar(S, '_' + name + '_loop', P, r, 9, up=(1, 0, 0), mat=mat)
+    S(f'{name} = _{name}_loop' + ''.join(f' | add(cyl({eye}, {r * 1.7:.3f}, segs=20, axis=y) | bevel("sharp", 0.5, 1) | move({x},{q * yy:.3f},{z}))' for q in (-1, 1)) + f' | mat("{mat}")')
+    for q, t in ((-1, 25), (1, -50)):
+        screw(S, f'{name}_screw{"r" if q < 0 else "l"}', (x, q * (yy + r * 0.8), z), eye * 0.72, 1.2, q, slot=t)
+
+
+def rope_ring(S, name, x, ry, rz, r, lobes, strands=2, per=5, k=9, deep=0.20, mat='brass', at=(0, 0)):
+    """A cable moulding: a ring round the x axis (half sizes ry, rz) cast or cut as a laid rope of radius r; lobes: strands counted round it."""
+    m = lobes * per
+    f, q = np.arange(m) / m * 2 * math.pi, np.arange(k) / k * 2 * math.pi
+    out = unit(np.stack([np.cos(f) / ry, np.sin(f) / rz], 1))
+    a = lobes * f[:, None] + strands * q[None]
+    rho = r * (1 - deep * (1 - np.abs(np.sin(a / 2)) ** 0.7))
+    G = np.empty((m, k, 3))
+    G[..., 0] = x + rho * np.sin(q)
+    G[..., 1] = at[0] + (ry * np.cos(f))[:, None] + rho * np.cos(q) * out[:, :1]
+    G[..., 2] = at[1] + (rz * np.sin(f))[:, None] + rho * np.cos(q) * out[:, 1:]
+    S.ring('_' + name, G)
+    S(f'{name} = _{name} | mat("{mat}")')
+
+
+def band(S, name, k, s0, s1, r, thick=1.5, rim=0.6, centre=0.0, n=72, mat='brass', more=''):
+    """A band drawn round stock and barrel together: k: the stock, from s0 to s1 along it; r: the barrel's radius there (its axis at z = centre)."""
+    from scipy.spatial import ConvexHull as Hull
+    t = np.arange(n) / n * 2 * math.pi
+    def around(s, g):
+        w = k.rings(np.array([s]), g)[0]
+        c = np.stack([np.full(n, w[0, 0]), (r + g) * np.cos(t), centre + (r + g) * np.sin(t)], 1)
+        q = np.concatenate([w, c])[:, 1:]
+        q = q[Hull(q).vertices]
+        L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(np.r_[q, q[:1]], axis=0), axis=1))]
+        o = np.interp(np.arange(n) / n * L[-1], L, np.r_[q[:, 0], q[:1, 0]]), np.interp(np.arange(n) / n * L[-1], L, np.r_[q[:, 1], q[:1, 1]])
+        a = np.arctan2(o[1] - centre, o[0]) % (2 * math.pi)
+        j = np.argsort(a)
+        b = np.interp(t, a[j], np.hypot(o[0], o[1] - centre)[j], period=2 * math.pi)
+        return np.stack([np.full(n, w[0, 0]), b * np.cos(t), centre + b * np.sin(t)], 1)
+    q = rim
+    G = [around(s0 + q, -0.8), around(s0, thick - q), around(s0 + q * 0.3, thick - q * 0.3), around(s0 + q, thick), around(s1 - q, thick), around(s1 - q * 0.3, thick - q * 0.3), around(s1, thick - q), around(s1 - q, -0.8)]
+    S.ring('_' + name, np.array(G))
+    S(f'{name} = _{name}{more} | mat("{mat}")')
+
+
+def whipping(S, name, k, s0, s1, r=1.2, gap=0.25, per=26, m=7, mat='cord', slack=0.06, over=None, seed=2):
+    """A cord wound turn beside turn round a stock from s0 to s1, both ends drawn in under it. over: (angle, half width in radians, mm): what it is wound over, a strap
+    along the belly for one. Returns its middle line, for laid()."""
+    pitch = 2 * r + gap
+    turns = (s1 - s0) / pitch
+    n = int(turns * per)
+    u = np.arange(n + 1) / per                                                  # in turns
+    t = 2 * math.pi * u + 1.0
+    rng = np.random.default_rng(seed)
+    knots = np.arange(int(turns) + 2)
+    sway, lift = np.interp(u, knots, rng.uniform(-0.3, 0.3, len(knots)) * gap), np.interp(u, knots, rng.uniform(0, 1, len(knots)) * slack * 2 * r)
+    g = r * 0.88 + lift - 2.4 * r * (1 - ease(0, 0.30, u)) - 2.4 * r * (1 - ease(0, 0.30, turns - u))
+    if over:
+        d = (t - over[0] + math.pi) % (2 * math.pi) - math.pi
+        g = g + over[2] * np.exp(-(d / over[1]) ** 4)
+    P = k.point(s0 + u * pitch + sway, t, g)
+    bar(S, name, P, r, m, up=(1, 0, 0), mat=mat)
+    return P
+
+
+def hanging_ring(S, name, p, u, R, r, lean=0.0, eye=4.2, mat='iron'):
+    """A ring hanging in an eye bolt, its round to the side of the gun: p: where the bolt leaves the wood, u: its direction there (in the xz plane); R, r: of the ring;
+    lean: degrees it swings along x."""
+    p, u = np.asarray(p, float), unit(np.asarray(u, float))
+    a = math.degrees(math.atan2(u[0], u[2]))
+    S(f'_{name}_foot = revolve({pts([(0, -5), (r * 1.1, -5), (r * 1.1, 0), (eye * 1.25, 0), (eye * 1.25, 0.9), (r * 1.25, 2.0), (r * 1.05, 4.0), (0, 4.0)])}, segs=24) | rot(0,{a:.3f},0) | move({p[0]:.3f},{p[1]:.3f},{p[2]:.3f})')
+    c = p + u * (3.2 + eye)
+    t = np.arange(20) / 20 * 2 * math.pi
+    q = np.array([0, 1.0, 0])
+    bar(S, f'_{name}_eye', c + eye * (np.cos(t)[:, None] * u + np.sin(t)[:, None] * q), r * 0.95, 9, up=np.cross(u, q), mat=mat, closed=True)
+    S(f'{name}_eye = _{name}_foot | add(_{name}_eye) | mat("{mat}")')
+    t = np.arange(44) / 44 * 2 * math.pi
+    down = np.array([math.sin(math.radians(lean)), 0, -math.cos(math.radians(lean))])
+    c = c + u * (eye - r * 1.9) + down * (R - 0.0)
+    bar(S, name, c + R * (np.cos(t)[:, None] * down + np.sin(t)[:, None] * np.cross(q, down)), r, 10, up=q, mat=mat, closed=True)
+
+
+def tacks(S, name, k, at, r=2.6, h=1.1, side=-1, mat='brass'):
+    """Round-headed tacks driven into the side of a stock: at: their (s, height above the middle line of the stock there)."""
+    dome = [(0, -2.5), (r * 0.45, -2.5), (r * 0.5, -0.4), (r * 0.97, -0.4), (r, 0.05), (r * 0.86, h * 0.45), (r * 0.52, h * 0.86), (0, h)]
+    out = []
+    for i, (s, z) in enumerate(at):
+        C, U, hu, hd, w, pu, pd = k.at(np.array([float(s)]))
+        t = math.asin(float(np.clip(z / (hu[0] if z > 0 else hd[0]), -1, 1)) ** 1.0) if z >= 0 else -math.asin(min(1.0, -z / hd[0]))
+        p_ = pu[0] if z >= 0 else pd[0]
+        t = math.asin(min(1.0, abs(z) / (hu[0] if z >= 0 else hd[0])) ** (p_ / 2)) * (1 if z >= 0 else -1)
+        t = math.pi - t if side < 0 else t
+        P = k.point(np.array([s]), np.array([t]))[0]
+        e = 0.6
+        n = unit(np.cross(k.point(np.array([s + e]), np.array([t]))[0] - k.point(np.array([s - e]), np.array([t]))[0], k.point(np.array([s]), np.array([t + 0.02]))[0] - k.point(np.array([s]), np.array([t - 0.02]))[0]))
+        n = n * (1 if n[1] * side > 0 else -1)
+        ax = unit(np.cross([0, 0, 1.0], n))
+        ang = math.degrees(math.acos(float(np.clip(n[2], -1, 1))))
+        out.append((P, n))
+        S(f'{"_" if i else "_"}{name}{i} = revolve({pts(dome)}, segs=14) | rot({ang:.3f}, axis=({ax[0]:.5f},{ax[1]:.5f},{ax[2]:.5f})) | move({P[0]:.3f},{P[1]:.3f},{P[2]:.3f})')
+    S(f'{name} = _{name}0' + ''.join(f' | add(_{name}{i})' for i in range(1, len(out))) + f' | mat("{mat}")')
+    return out
+
+
+# ------------------------------------------------------------------ the flint lock
+
+def _flint(S, name, tip, back, z, half, thick, mid, more, seed=5, wrap=1.1, mat='leather'):
+    """A knapped flint in its leather: from back to tip along x, z: its middle height, half: half its width, thick: at the back; mid: y of its middle."""
+    b = back + 1.0
+    o = np.concatenate([curve([(b + 0.62 * (tip - back), z + thick / 2 + 0.3), (b + 0.35 * (tip - back), z + thick / 2 + 0.7), (b, z + thick / 2 + 0.1), (b - 1.2, z), (b, z - thick / 2 - 0.1), (b + 0.35 * (tip - back), z - thick / 2 - 0.7),
+                               (b + 0.60 * (tip - back), z - thick / 2 - 0.4)], 5)])
+    T = unit(np.gradient(o, axis=0))
+    N = np.stack([-T[:, 1], T[:, 0]], 1)
+    N = N * np.sign((N * (o - [b + 0.3 * (tip - back), z])).sum(1))[:, None]
+    u = np.linspace(0, 1, len(o))
+    w = half * 0.99 + 0.55 * np.sin(u * 17 + seed) + 0.4 * np.sin(u * 41 + 1)
+    puff = wrap * (0.80 + 0.16 * np.sin(u * 23 + seed))
+    q = np.arange(12) / 12 * 2 * math.pi
+    e = lambda v: np.sign(v) * np.abs(v) ** 0.5
+    S.skin('_' + name + '_pad', np.stack([o[:, 0], 0 * u + mid, o[:, 1]], 1)[:, None] + (w[:, None] * e(np.cos(q)))[..., None] * np.array([0, 1.0, 0])
+           + (puff[:, None] * e(np.sin(q)))[..., None] * np.stack([N[:, 0], 0 * u, N[:, 1]], 1)[:, None])
+    S(f'leather = _{name}_pad{more} | mat("{mat}")')
+    rng = np.random.default_rng(seed)
+    L, v = tip - back, []
+    for yy in np.linspace(-half * 0.93, half * 0.93, 8):
+        for a, h, j in ((0.05, -0.46, .4), (0.45, -0.50, .7), (0.74, -0.40, .5), (1.0, -0.05, .45), (0.80, 0.24, .6), (0.55, 0.47, .8), (0.05, 0.48, .4)):
+            v.append((back + a * L + rng.normal(0, j), mid + yy * (1 + rng.normal(0, 0.02)), z + h * thick + rng.normal(0, j * 0.4)))
+    v = np.array(v)
+    h = ConvexHull(v)
+    used = np.unique(h.simplices)
+    at = {int(i): n for n, i in enumerate(used)}
+    c = v.mean(0)
+    f = [tuple(at[int(i)] for i in (s if np.cross(v[s[1]] - v[s[0]], v[s[2]] - v[s[0]]) @ (v[s[0]] - c) > 0 else s[::-1])) for s in h.simplices]
+    S.mesh('_' + name, v[used], f)
+    S(f'flint = _{name} | bevel("sharp", 0.12, 1){more} | mat("flint")')
+
+
+def flint_lock(S, y, m):
+    """A flint lock at half cock on the right side, its plate's outer face at |y| = y. m: its measures, all in the gun's own x and z:
+      plate     outline (x, z), closed; bevel: of its rim; thick; crown: mm by which its face bulges
+      pan       (x, z) of the middle of its top edge; size (half length, how far it stands out, depth); fence: height of the wall behind it; pan_mat
+      steel     its height above the pan; lean: how far its head leans to the muzzle; inner: |y| of its inner edge (beside the barrel); outer; pivot (x, z)
+      spring    (x, z) of its screw; tumbler (x, z); cock 'ring' or 'swan'; reach: from the tumbler to the lower jaw; tilt: degrees the cock lies back
+      jaw       (back, front, half width) of the jaws; body: thickness of the cock
+    Returns the outline of the plate."""
+    px, pz = m['pan']
+    a, o, d = m['size']
+    slab(S, 'lock_plate', m['plate'], y - m.get('thick', 5.5), y, (0.3, m.get('bevel', 1.1)), 1.8, m.get('round', 3), mat='steel', bulge=(m['crown'], *m['tumbler']) if m.get('crown') else None)
+    # ---- the pan: a boat that ends flat against a wall towards the cock, an arm from its bow to the pivot of the steel
+    x0, x1 = px - a - 1.2, px + a + 1.5
+    u = np.linspace(0, 1, 15)
+    keel, beam = along([(0, .62), (.15, .80), (.45, 1), (.75, .84), (.92, .56), (1, .36)], u) * d, along([(0, .90), (.15, .97), (.45, 1), (.78, .90), (.93, .64), (1, .44)], u) * o
+    t = np.linspace(0, math.pi, 17)
+    sec = []
+    for x, k, w in zip(x0 + (x1 - x0) * u, keel, beam):                          # from the plate over the top edge outwards and back below
+        c, q = np.cos(t), np.sin(t)
+        hull = np.stack([0 * t + x, -(y - 2.0) - (w + 2.0) * np.clip((1 + c) / 2, 0, 1) ** 0.62, pz - k * q ** 0.86], 1)
+        sec.append(np.concatenate([hull, [[x, -(y - 2.0), pz]]])[:-1])
+    S.skin('_boat', np.array(sec))
+    S(f'_bowl = sphere(1, segs=40) | scale({a * 0.70:.3f},{o * 0.40:.3f},{d * 0.55:.3f}) | move({px},{-y - o * 0.47:.3f},{pz + 0.6})')
+    fence = curve([(-o * 0.92, -d * 0.42), (-o * 0.99, -0.5), (-o * 0.95, m['fence'] * 0.60), (-o * 0.72, m['fence'] * 0.97), (-o * 0.40, m['fence'] * 1.0), (-2.4, m['fence'] * 0.80), (0.6, m['fence'] * 0.34), (0.8, -d * 0.52), (-o * 0.45, -d * 0.66)], 5, True)
+    fo = even(fence, 1.0)
+    S.skin('_fence', np.array([np.stack([np.full(len(q), x0 - 1.7 + h), -y + q[:, 0], pz + q[:, 1]], 1) for h, q in loops(fo, 0, 2.9, 0.7, 2)]))
+    qx, qz = m['pivot']
+    arm = curve([(px + a * 0.30, pz - 1.6), (px + a * 0.95, pz - 0.8), (qx - 6.0, qz + 4.2), (qx - 1.0, qz + 5.6), (qx + 3.8, qz + 4.2), (qx + 5.6, qz), (qx + 3.8, qz - 4.2), (qx - 1.0, qz - 5.6), (qx - 6.4, qz - 4.4), (px + a * 0.95, pz - 7.4), (px + a * 0.25, pz - 7.6)], 5, True)
+    slab(S, '_armq', arm, y + o * 0.70, y + o * 0.70 + 4.0, (0.4, 1.0), 1.1)
+    S(f'pan = _boat | cut(_bowl) | bevel("sharp and z>{pz - 0.4}", 0.5, 2) | add(_fence) | add(_armq) | mat("{m.get("pan_mat", "steel")}")')
+    # ---- the steel: cover and face are one forging, drawn to a shield seen from the front; its tail runs between the plate and the arm of the pan
+    H, lean = m['steel'], m['lean']
+    yo, yi = m['outer'], m['inner']
+    hw, cy = (yo - yi) / 2, -(yo + yi) / 2
+    F = curve([(px - a + 0.5, pz + 0.2, 'c'), (px + a * 0.4, pz + 0.2), (px + a + 1.0, pz + 0.2, 'c'), (px + a + 1.2, pz + 4.6), (px + a * 0.90, pz + 7.6), (px + a * 0.55, pz + 10.6), (px + a * 0.34 + lean * 0.1, pz + H * 0.32), (px + lean * 0.36 + 3.9, pz + H * 0.50), (px + lean * 0.66 + 3.7, pz + H * 0.72),
+               (px + lean + 4.4, pz + H * 0.90), (px + lean + 5.6, pz + H * 0.975), (px + lean + 3.6, pz + H * 1.0), (px + lean + 0.4, pz + H * 0.94), (px + lean * 0.70 - 1.4, pz + H * 0.76), (px + lean * 0.40 - 2.7, pz + H * 0.54), (px + lean * 0.10 - 3.9, pz + H * 0.32), (px - a * 0.44, pz + H * 0.18),
+               (px - a * 0.70, pz + 6.0), (px - a + 0.3, pz + 5.0)], 5, True)
+    fo = even(F, 1.3)
+    top = lambda v: 1 - 0.23 * (1 - np.maximum(1 - np.abs(v) ** 2.8, 0) ** (1 / 2.8))  # how high the shield reaches at v = -1..1 of its width
+    run = lambda v: along([(0, 0.17 * a - 2), (.32, 0.17 * a + 0.1 * lean - 2), (.50, .38 * lean + 0.6), (.72, .68 * lean + 1.2), (.90, lean + 2.2), (1, lean + 3)], np.clip(v, 0, 1))
+    rows = []
+    rs = m.get('soft', 1.5)
+    ends = loops(fo, -hw, hw, rs, 3)
+    for h, q in ends[:4] + [(v * hw, fo) for v in (-0.80, -0.70, -0.55, -0.32, 0, 0.32, 0.55, 0.70, 0.80)] + ends[4:]:
+        z0 = q[:, 1] - pz
+        z = z0 * (1 - ease(0.16 * H, 0.75 * H, z0) * (1 - top(min(1.0, abs(h) / hw))))
+        x = q[:, 0] + run(z / H) - run(z0 / H)                                   # the corners lie lower on the same bent sheet
+        rows.append(np.stack([x - 0.9 * (h / hw) ** 2 * ease(0.2 * H, 0.6 * H, z0), np.full(len(q), cy + h), pz + z], 1))
+    S.skin('_face', np.array(rows))
+    ty = (y + 0.7, y + o * 0.70 - 0.5)
+    tail = curve([(px + a * 0.3, pz + 0.6), (px + a * 0.95, pz + 0.4), (qx - 6.2, qz + 1.0), (qx - 3.6, qz - 3.2), (qx + 1.0, qz - 4.4), (qx + 5.4, qz - 2.6), (qx + 9.4, qz - 1.2), (qx + 13.2, qz + 0.2), (qx + 14.4, qz + 2.4), (qx + 12.6, qz + 4.4), (qx + 7.6, qz + 5.4), (qx + 1.6, qz + 7.4), (px + a * 1.05, pz + 6.4), (px + a * 0.3, pz + 6.6)], 5, True)
+    slab(S, '_tailq', tail, *ty, 1.0, 1.1)
+    S('frizzen = _face | add(_tailq) | mat("steel")')
+    screw(S, 'frizzen_screw', (qx - 0.6, -y - o * 0.70 - 3.9, qz), 3.7, 1.6, slot=40)
+    # ---- its feather spring: a flat V on the plate, its bend under the pan, its upper leaf under the toe; the lower leaf ends in a leaf round its screw
+    sx, sz = m['spring']
+    bx = px + a * 0.62
+    rb, w_ = m.get('bend', 3.3), np.radians(np.linspace(-90, -270, 13))
+    c = np.concatenate([np.linspace([sx - 1.0, sz], [bx + rb, sz], 6)[:-1], np.stack([bx + rb + rb * np.cos(w_), sz + rb + rb * np.sin(w_)], 1),
+                        curve([(bx + rb, sz + 2 * rb), (bx + rb + 6, sz + 2 * rb - 0.3), (qx + 2, qz - 7.3), (qx + 8.0, qz - 4.4), (qx + 12.4, qz - 2.1), (qx + 14.8, qz - 1.7)], 5)[1:]])
+    u = np.linspace(0, 1, len(c))
+    w = np.interp(u, [0, 0.03, 0.20, 0.75, 1], [2.6, 3.0, o * 0.44 + 0.4, o * 0.44 + 0.4, o * 0.36])
+    d_ = np.gradient(c, axis=0)
+    strip(S, '_leafq', np.stack([c[:, 0], -(y - 0.4 + w / 2), c[:, 1]], 1), np.stack([-d_[:, 1], 0 * u, d_[:, 0]], 1), w / 2, np.interp(u, [0, 0.12, 0.30, 0.45, 0.70, 0.92, 1], [2.6, 2.1, 1.7, 1.7, 1.4, 1.1, 0.7]), 16, 5.0)
+    fin = curve([(sx + 11.0, sz + 1.6, 'c'), (sx + 7.0, sz + 2.8), (sx + 3.6, sz + 4.4), (sx - 0.5, sz + 4.6), (sx - 4.6, sz + 2.6), (sx - 5.0, sz - 1.6), (sx - 1.2, sz - 4.0), (sx + 3.0, sz - 3.4), (sx + 6.8, sz - 1.0)], 4, True)
+    slab(S, '_finq', fin, y - 0.4, y + 3.0, (0.2, 0.9), 1.0)
+    S('frizzen_spring = _leafq | add(_finq) | mat("steel")')
+    screw(S, 'spring_screw', (sx, -y - 2.9, sz), 3.4, 1.5, slot=70)
+    # ---- the cock, drawn upright over its tumbler and then laid back to half cock
+    tx, tz = m['tumbler']
+    R = m['reach']
+    b0, b1, jw = m['jaw']
+    body, mid = m['body'], -(y + 1.2 + m['body'] / 2)
+    jy = mid - m.get('jaw_out', 0.0)
+    more = f' | rot(0,{-m["tilt"]},0) | move({tx},0,{tz})'
+    g = R / 48.0
+    jt = 5.8 * g ** 0.5                                                         # thickness of a jaw
+    ro = m.get('boss', 13.6 * g)
+    fl = m.get('flint', 8.6)
+    gap = fl + 2.6
+    jaw = curve([(b1, -jw * 0.78), (b1 - 2.8, -jw * 0.97), (b1 * 0.35, -jw), (b0 + 7, -jw * 0.84), (b0 + 0.8, -jw * 0.52), (b0 - 0.6, 0), (b0 + 0.8, jw * 0.52), (b0 + 7, jw * 0.84), (b1 * 0.35, jw), (b1 - 2.8, jw * 0.97), (b1, jw * 0.78), (b1 + 0.9, 0)], 6, True)
+    def plate_(name, z0, z1, bite=0.0):                                          # a jaw lies flat: its outline is in x and y
+        o_ = even(jaw, 1.3)
+        S.skin('_' + name, np.array([np.stack([q[:, 0], jy + q[:, 1], np.full(len(q), z) + bite * (q[:, 0] - b0) / (b1 - b0)], 1) for z, q in loops(o_, z0, z1, 1.25, 3)]))
+    comb = R + gap + jt + 7.5 * g
+    plate_('jawq', R - jt, R)
+    if m['cock'] == 'ring':
+        A = curve([(ro, 0), (ro * 0.92, 5.6 * g), (8.9 * g, 12.0 * g), (6.6 * g, 19 * g), (6.8 * g, 26 * g), (9.6 * g, 33.4 * g), (14.6 * g, R - jt - 1.2), (18.6 * g, R - jt + 1.6), (16.0 * g, R - 1.6), (b0 + 9.0, R - 0.9), (b0 + 4.8, R + 2.6), (b0 + 3.6, R + gap * 0.6), (b0 + 3.2, R + gap + 2),
+                   (b0 + 1.6, comb - 3.4), (b0 - 2.4, comb + 2.6), (b0 - 6.4, comb + 4.6), (b0 - 9.2, comb + 4.3), (b0 - 9.8, comb + 2.0), (b0 - 7.0, comb - 1.6), (b0 - 4.7, comb - 8), (b0 - 4.4, R + gap - 4), (b0 - 5.2, R + 0), (b0 - 7.6, R - 10 * g), (b0 - 8.0, 27 * g), (b0 - 6.0, 18 * g), (-ro * 1.0, 8.5 * g),
+                   (-ro * 1.01, 0), (-ro * 0.72, -ro * 0.72), (0, -ro * 1.02), (ro * 0.72, -ro * 0.72)], 5, True)
+        ring = curve([(b0 + 4.0, 17.0 * g), (b0 + 8.4, 21.8 * g), (b0 + 9.4, 28.0 * g), (b0 + 7.0, 34.0 * g), (b0 + 2.6, 36.6 * g), (b0 - 1.8, 34.2 * g), (b0 - 3.2, 28.0 * g), (b0 - 1.4, 21.4 * g)], 5, True)
+        slab(S, '_bodyq', A, -mid - body / 2, -mid + body / 2, (1.2, body * 0.36), 1.2, 3, [ring], body * 0.24)
+        S(f'cock = _bodyq | add(_jawq) | add(revolve({pts([(0, -2.0), (ro * 0.80, -2.0), (ro * 0.82, 0.2), (ro * 0.76, 1.1), (0, 1.1)])}, segs=40) | rot(90,0,0) | move(0,{mid - body / 2:.3f},0)){more} | mat("steel")')
+    else:
+        path = curve([(0.8 * g, -4 * g), (0, 3.5 * g), (-3.0 * g, 11 * g), (-9.6 * g, 19 * g), (-12.4 * g, 28 * g), (-9.0 * g, 37 * g), (-1.5 * g, R - 5.0), (8 * g, R - 3.6)], 7)
+        k = np.linspace(0, 1, len(path))
+        T = unit(np.gradient(path, axis=0))
+        A, B = np.interp(k, [0, 0.10, 0.26, 0.48, 0.72, 0.9, 1], [4.0, 8.6, 7.4, 4.9, 4.1, 3.8, 2.4]) * g, np.interp(k, [0, 0.14, 0.26, 0.40, 0.62, 1], [0.9, 1.6, 3.0, 4.6, 4.7, 4.6]) * g
+        t = np.arange(22) / 22 * 2 * math.pi
+        S.skin('_neck', np.stack([path[:, 0], 0 * k + mid, path[:, 1]], 1)[:, None] + (A[:, None] * np.cos(t))[..., None] * np.stack([-T[:, 1], 0 * k, T[:, 0]], 1)[:, None] + (B[:, None] * np.sin(t))[..., None] * np.array([0, 1.0, 0]))
+        spur = curve([(b0 + 7.0, R - 2.4), (b0 + 4.6, R + 3), (b0 + 3.4, R + gap * 0.7), (b0 + 2.2, R + gap + 3), (b0 - 0.2, comb - 3), (b0 - 4.8, comb + 3.6), (b0 - 10.0, comb + 5.4), (b0 - 11.6, comb + 3.6), (b0 - 7.8, comb + 0.4), (b0 - 5.2, comb - 7), (b0 - 4.4, R + gap - 5), (b0 - 5.0, R), (b0 - 4.6, R - 6 * g), (b0 - 2.2, R - 10.5 * g), (b0 + 2.4, R - 11 * g), (b0 + 6.0, R - 7 * g)], 5, True)
+        slab(S, '_spurq', spur, -mid - 3.6 * g, -mid + 3.6 * g, 1.6 * g, 1.1)
+        S(f'_base = revolve({pts(np.concatenate([[(0, 0)], curve([(ro * 0.90, 0), (ro, 1.8), (ro * 0.97, 4.4), (ro * 0.84, 6.8), (ro * 0.70, 8.0)], 4), [(0, 8.6)]]))}, segs=44) | rot(90,0,0) | move(0,{-y - 0.4},0)')
+        S(f'cock = _neck | add(_base) | add(_jawq) | add(_spurq){more} | mat("steel")')
+    face = mid - body / 2 - 1.0 if m['cock'] == 'ring' else -y - 8.6
+    S(f'tumbler_screw = revolve({pts([(0, -4), (ro * 0.34, -4), (ro * 0.34, 0), (ro * 0.50, 0), (ro * 0.525, 0.4), (ro * 0.51, 1.2), (ro * 0.42, 1.9), (ro * 0.2, 2.3), (0, 2.4)])}, segs=32) | cut(box({ro * 2:.3f},1.3,2) | rot(0,0,112) | move(0,0,2.5)) | rot(90,0,0) | move(0,{face:.3f},0){more} | mat("steel")')
+    zt = R + gap
+    plate_('topq', zt, zt + jt * 0.90, -1.4)
+    S(f'top_jaw = _topq | cut(box(14.0,{7.8 * g:.3f},30) | move({b0 - 3.0},0,{zt}) | move(0,{jy},0)){more} | mat("steel")')
+    jx, q = (b0 + b1) * 0.44, g
+    head = np.concatenate([[(0, -gap - 5), (2.8 * q, -gap - 5), (2.8 * q, -1.0)], curve([(5.2 * q, -1.0, 'c'), (6.0 * q, 0.6 * q), (6.1 * q, 2.2 * q), (4.9 * q, 3.6 * q), (3.7 * q, 5.0 * q), (4.0 * q, 6.6 * q), (5.7 * q, 8.2 * q), (6.7 * q, 10.6 * q), (6.2 * q, 13.0 * q), (4.2 * q, 14.8 * q), (1.6 * q, 15.5 * q)], 3), [(0, 15.6 * q)]])
+    S(f'jaw_screw = revolve({pts(head)}, segs=26) | cut(cyl({1.9 * q:.3f}, 30, segs=16, axis=y) | move(0,0,{10.7 * q:.3f})) | cut(box(20,{1.5 * q:.3f},{5 * q:.3f}) | move(0,0,{15.8 * q:.3f})) | rot(0,0,35) | move({jx:.3f},{jy},{zt + jt * 0.90 - 0.8:.3f}){more} | mat("steel")')
+    _flint(S, 'flint', b1 + m.get('edge', 7.0), b0 + 8.5, R + gap / 2 - 0.2, jw * 0.96, fl, jy, more, m.get('seed', 5))
+    return m['plate']
+
+
+# ------------------------------------------------------------------ paint
+
+def timber(light=(0.190, 0.098, 0.047), dark=(0.055, 0.026, 0.013), along=(1, 0, 0), heart=(0, 170, -70), ring=6.0, streaks=0.6, curl=0.5, pore=0.6, oil=0.7, bruises=0.5, seed=0):
+    """Oiled gunstock wood: the figure of a plank sawn beside its heart, so that broad years run over the flat of a butt in long tongues and close up to lines on its
+    back; dark streaks of heartwood; fine pores along the grain; bruises that were steamed and rubbed over. heart: a point on the pith; ring: mm to a year."""
+    light, dark = np.asarray(light, np.float32), np.asarray(dark, np.float32)
+    d = unit(np.asarray(along, np.float32))
+    year = np.random.default_rng(7 + seed).uniform(0.25, 1.0, 512).astype(np.float32)
+    def f(t):
+        q = t.p - np.asarray(heart, np.float32)
+        x = q @ d
+        R = np.linalg.norm(q - x[:, None] * d, axis=1) + 20 * (t.noise(95, 3, 1 + seed, (d, 3.2)) - 0.5) + 6.0 * (t.noise(26, 3, 2 + seed, (d, 4)) - 0.5) + 1.3 * (t.noise(5, 3, 3 + seed, (d, 7)) - 0.5)
+        k = R / ring
+        k = k + 0.45 * np.sin(1.7 * k + 0.6)                                     # years of unequal breadth
+        n = np.floor(k)
+        fr = k - n
+        late = fr ** 2.0 * (1 - H.step(0.94, 1.0, fr)) * year[n.astype(int) % 512]
+        heartwood = H.step(0.46, 0.80, 0.7 * t.noise(30, 4, 4 + seed, (d, 7)) + 0.3 * t.noise(7, 3, 24 + seed, (d, 12)))
+        m = np.clip(0.06 + 0.58 * late + streaks * 0.95 * heartwood + 0.34 * (t.noise(1.0, 3, 5 + seed, (d, 20)) - 0.5) + 0.25 * (t.noise(9, 3, 6 + seed, (d, 6)) - 0.5), 0, 1)
+        c = H.lerp(light, dark, m)
+        w = np.sin((x + 16 * t.noise(34, 3, 7 + seed)) * 0.55) * H.step(0.42, 0.68, t.noise(70, 2, 8 + seed))
+        c = c * (1 + 0.16 * curl * w)[:, None]
+        p = H.step(0.63, 0.79, t.noise(0.27, 2, 9 + seed, (d, 22))) * (1.0 - 0.6 * fr)
+        c = H.lerp(c, dark * 0.32, 0.55 * pore * p)
+        edge = np.clip((0.85 * t.ridge + 0.45 * t.ridge2) * H.step(0.30, 0.62, t.noise(4.5, 4, 10 + seed)), 0, 1)
+        c = H.lerp(c, light * 1.25, 0.60 * edge)
+        dirt = np.clip(0.60 * t.hollow2 + 0.45 * t.hollow, 0, 1)
+        c = c * (1 - 0.45 * dirt)[:, None] * (0.92 + 0.16 * t.noise(48, 3, 11 + seed))[:, None]
+        dent = H.step(0.20, 0.03, t.spots(24, 12 + seed) / (0.4 + 1.2 * t.noise(30, 2, 13 + seed))) * H.step(0.46, 0.62, t.noise(40, 2, 14 + seed)) * bruises
+        s_ = t.scratches(int(90 * bruises), 13, 0.09, None, 1, 15 + seed) if bruises else np.zeros(len(t), np.float32)
+        c = H.lerp(c, dark * 0.45, 0.40 * s_ + 0.30 * dent)
+        r = 0.60 - 0.24 * oil + 0.12 * (t.noise(9, 4, 16 + seed) - 0.5) + 0.20 * p * pore + 0.10 * edge + 0.14 * dirt + 0.10 * s_
+        h = -0.040 * p * pore - 0.24 * dent - 0.045 * s_ + 0.010 * (t.noise(0.35, 2, 17 + seed, (d, 22)) - 0.5) - 0.02 * late * (1 - oil) + 0.05 * (t.noise(10, 3, 18 + seed) - 0.5)
+        return c, np.clip(r, 0.2, 0.95), np.zeros(len(t), np.float32), h
+    return f
+
+
+def near(*spots):
+    """0..1 round some places, for the painters below: spots: (point, reach in mm: one number or three, share)."""
+    def f(t):
+        k = np.zeros(len(t), np.float32)
+        for p, reach, share in spots:
+            d = np.linalg.norm((t.p - np.asarray(p, np.float32)) / np.asarray(reach, np.float32), axis=1)
+            k = np.maximum(k, share * np.exp(-1.3 * d * d))
+        return k
+    return f
+
+
+def tended(tint, skin, crust, amount=0.25, polish=0.55, along=None, wet=None, rub=None, marks=50, grain=0.0, bloom=0.0, wave=0.035, seed=0):
+    """A metal that somebody looks after: one even tone with the fine marks of its cleaning, a thin skin of tarnish that is thickest where no cloth gets to, bright edges.
+    tint, skin, crust: colours of the clean metal, of its tarnish and of what sits in corners and pits. amount 0..1: how much of the skin lies on the open faces;
+    wet, rub: functions of the texels, 0..1: where damp stays (skin, freckles, small pits in company) and where hands or leather keep it bright; along: the way it is
+    wiped; marks: fine scratches; grain: mm of the skin of the sand it was cast in; wave: mm by which
+    file and wheel left it uneven; bloom 0..1: how far the crust is laid over the damp places as a film."""
+    def f(t):
+        d = (1, 0, 0) if along is None else along
+        soft = 0.6 * t.noise(46, 4, 1 + seed, (d, 4.0)) + 0.4 * t.noise(9, 4, 2 + seed, (d, 2.5))
+        w = np.zeros(len(t), np.float32) if wet is None else np.clip(wet(t), 0, 1).astype(np.float32)
+        b = np.zeros(len(t), np.float32) if rub is None else np.clip(rub(t), 0, 1).astype(np.float32)
+        shade = H.step(0.75, 0.25, t.ao)
+        k = np.clip(amount * (0.35 + 1.3 * soft) * (1 - 0.75 * b) + 0.62 * t.hollow + 0.42 * t.hollow2 + 0.45 * shade + 0.55 * w * (0.5 + soft) - 0.75 * t.ridge - 0.38 * t.ridge2, 0, 1)
+        c = H.lerp(tint, skin, k)
+        c = c * (0.93 + 0.14 * t.noise(3.2, 3, 3 + seed, (d, 3)))[:, None]
+        # freckles: ragged, of every size, thick where the damp sat and thinning out from there
+        g = 0.55 * t.noise(0.9, 4, 4 + seed) + 0.45 * t.noise(0.28, 2, 5 + seed)
+        fr = H.step(0.60, 0.72, g + 0.24 * (w - 0.55) + 0.10 * (t.noise(6, 3, 6 + seed) - 0.5) + 0.10 * t.hollow2) * np.clip(w * 1.6 + 0.5 * t.hollow2 + 0.25 * amount, 0, 1)
+        c = H.lerp(c, crust, 0.86 * fr)
+        film = bloom * np.clip(w * H.step(0.40, 0.62, soft) + 0.8 * t.hollow * H.step(0.4, 0.7, t.noise(4, 3, 7 + seed)), 0, 1)
+        c = H.lerp(c, crust, 0.65 * film)
+        s = t.scratches(marks, 18, 0.045, along, 0.55, 8 + seed) if marks else np.zeros(len(t), np.float32)
+        c = H.lerp(c, np.asarray(tint) * 1.10, 0.35 * s * (1 - fr))
+        fine = t.noise(0.20, 2, 9 + seed, (d, 60) if along is not None else (d, 5))
+        r = 0.53 - 0.30 * polish + 0.24 * k - 0.07 * b + 0.10 * (t.noise(13, 4, 10 + seed, (d, 2)) - 0.5) + 0.09 * (fine - 0.5) + 0.07 * s + 0.32 * fr + 0.2 * film - 0.05 * t.ridge
+        h = 0.0030 * (fine - 0.5) - 0.008 * s - 0.022 * fr + wave * (t.noise(11, 2, 11 + seed, (d, 1.8)) - 0.5)
+        if grain:
+            h = h + grain * (t.noise(0.8, 3, 12 + seed) - 0.5) * (1 - 0.8 * b) * (1 - t.ridge)
+            r = r + 0.05 * (t.noise(0.6, 2, 13 + seed) - 0.5)
+        return c, np.clip(r, 0.16, 0.95), 1 - 0.30 * k - 0.62 * fr - 0.45 * film, h
+    return f
+
+
+def iron(amount=0.25, polish=0.55, **more):
+    """Gun iron and steel kept with oil and brick dust."""
+    return tended((0.520, 0.510, 0.490), (0.125, 0.090, 0.066), (0.052, 0.024, 0.012), amount, polish, **more)
+
+
+def yellow(amount=0.25, polish=0.60, **more):
+    """Cast brass that is polished: honey on the open faces, brown and then nearly black in the corners."""
+    return tended((0.83, 0.575, 0.235), (0.330, 0.190, 0.068), (0.036, 0.030, 0.016), amount, polish, **more)
+
+
+def gunmetal(amount=0.45, polish=0.45, **more):
+    """The bronze of a ship's gun: redder than brass, brown where hands are, a dull green film where salt water stands."""
+    return tended((0.610, 0.360, 0.175), (0.150, 0.082, 0.042), (0.060, 0.085, 0.058), amount, polish, **more)
+
+
+def sooted(painter, spots, black=(0.017, 0.016, 0.015), ash=(0.150, 0.142, 0.132)):
+    """Powder fouling over another painter: spots: (point, reach mm, (direction, factor) or None, share): burnt black and dull in the middle, streaming out along the
+    direction, grey with ash at its border; what stands out is wiped clean again."""
+    def f(t):
+        c, r, m, h, *more = painter(t)
+        k = np.zeros(len(t), np.float32)
+        for i, (p, reach, draw, share) in enumerate(spots):
+            q = t.p - np.asarray(p, np.float32)
+            if draw is not None:
+                d = unit(np.asarray(draw[0], np.float32))
+                a = q @ d
+                q = q - a[:, None] * d + (np.where(a > 0, a / draw[1], a))[:, None] * d
+            u = np.linalg.norm(q, axis=1) / reach
+            n = 0.55 * t.noise(reach * 0.45, 4, 70 + i, draw) + 0.45 * t.noise(1.4, 3, 80 + i)
+            k = np.maximum(k, share * np.clip(1.25 - u + 1.1 * (n - 0.5), 0, 1))
+        k = k * k * (3 - 2 * k)
+        k = np.clip(k * (1 - 0.45 * t.ridge - 0.2 * t.ridge2), 0, 1)
+        g = np.clip(4 * k * (1 - k), 0, 1) * H.step(0.42, 0.66, t.noise(3.0, 3, 90))
+        c = H.lerp(H.lerp(c, black, 0.94 * k), ash, 0.30 * g)
+        return (c, r + (0.86 - r) * k, m * (1 - 0.88 * k), h * (1 - 0.5 * k) + 0.012 * k * (t.noise(0.5, 2, 91) - 0.5), *more)
+    return f
+
+
+def handled(painter, where, tone=0.62, gloss=0.36, warm=(1.0, 0.94, 0.86)):
+    """Wood, leather or horn darkened and polished by hands: where: a function of the texels, 0..1 (see near())."""
+    def f(t):
+        c, r, m, h, *more = painter(t)
+        k = np.clip(where(t) * (0.75 + 0.5 * t.noise(14, 3, 60)), 0, 1)
+        k = k * (1 - 0.6 * t.hollow)
+        return (c * (1 - k * (1 - tone))[:, None] * (1 + k[:, None] * (np.asarray(warm, np.float32) - 1)), r + (gloss + 0.06 * (t.noise(5, 3, 61) - 0.5) - r) * 0.85 * k, m, h * (1 - 0.65 * k), *more)
+    return f
+
+
+def scraped(painter, where, count=120, length=22.0, width=0.16, along=(0, 0, 1), spread=0.5, depth=0.05, bright=None, dark=0.0, seed=0):
+    """Longer, rougher marks where a thing is set down, dragged or knocked: where: a function of the texels, 0..1; bright: the colour laid bare; dark: how black the
+    dirt in the marks is."""
+    def f(t):
+        c, r, m, h, *more = painter(t)
+        k = np.clip(where(t), 0, 1) * np.maximum(t.scratches(count, length, width, along, spread, 40 + seed), 0.8 * t.scratches(count // 2, length * 0.5, width * 2.0, along, spread * 1.6, 41 + seed))
+        if bright is not None:
+            c = H.lerp(c, bright, 0.7 * k * (1 - dark))
+        return (H.lerp(c, (0.02, 0.015, 0.011), 0.75 * k * dark), r + 0.12 * k, m, h - depth * k, *more)
+    return f
+
+
+def _within(o, P):
+    """Which points lie inside a closed outline."""
+    out = np.zeros(len(P), bool)
+    i = np.nonzero(((P > o.min(0)) & (P < o.max(0))).all(1))[0]
+    x, z = P[i, 0], P[i, 1]
+    c = np.zeros(len(i), bool)
+    for a, b in zip(o, np.roll(o, -1, 0)):
+        if a[1] != b[1]:
+            c ^= ((a[1] > z) != (b[1] > z)) & (x < a[0] + (z - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
+    out[i] = c
+    return out
+
+
+def carved(painter, outline, height=0.6, soft=1.4, axis=2, side=1):
+    """A low relief: the wood inside a closed outline (in the two coordinates other than `axis`) left standing `height` mm above what lies round it."""
+    from scipy.spatial import cKDTree
+    keep = [i for i in range(3) if i != axis]
+    o = np.asarray(outline, float)
+    tree = cKDTree(np.concatenate([a + (b - a) * np.linspace(0, 1, max(2, int(np.linalg.norm(b - a) / 0.3)), endpoint=False)[:, None] for a, b in zip(o, np.roll(o, -1, 0))]))
+    def f(t):
+        c, r, m, h, *more = painter(t)
+        d, _ = tree.query(t.p[:, keep], distance_upper_bound=soft * 4, workers=-1)
+        d = np.where(np.isfinite(d), d, soft * 4) * np.where(_within(o, t.p[:, keep]), 1, -1)
+        on = H.step(0.35, 0.6, t.n[:, axis] * side)
+        up = H.step(-soft / 2, soft / 2, d)
+        foot = np.exp(-((d + soft * 0.8) / (soft * 0.8)) ** 2) * on
+        return (H.lerp(c, (0.02, 0.013, 0.009), 0.45 * foot), r + 0.1 * foot, m, h + height * up * on - 0.25 * height * foot, *more)
+    return f
+
+
+# ------------------------------------------------------------------ numbers as an armourer cuts them
+
+_STROKES = {'0': [[(.30, 1), (.08, .82), (.03, .5), (.08, .18), (.30, 0), (.52, .18), (.57, .5), (.52, .82), (.30, 1)]], '1': [[(.10, .78), (.32, 1), (.32, 0)], [(.14, 0), (.50, 0)]],
+            '2': [[(.05, .78), (.14, .95), (.32, 1), (.50, .92), (.55, .74), (.46, .52), (.04, 0), (.58, 0)]], '3': [[(.05, .88), (.20, 1), (.40, .98), (.53, .84), (.50, .64), (.28, .53)], [(.28, .53), (.52, .44), (.57, .24), (.44, .05), (.22, 0), (.03, .12)]],
+            '4': [[(.44, 0), (.44, 1), (.02, .30), (.60, .30)]], '5': [[(.52, 1), (.12, 1), (.08, .56), (.28, .64), (.48, .54), (.56, .32), (.46, .08), (.24, 0), (.03, .10)]],
+            '6': [[(.48, .98), (.24, .82), (.08, .52), (.05, .26), (.18, .04), (.36, 0), (.53, .14), (.55, .34), (.42, .52), (.22, .52), (.07, .34)]], '7': [[(.03, .90), (.03, 1), (.57, 1), (.20, 0)]],
+            '8': [[(.30, .53), (.10, .66), (.10, .88), (.30, 1), (.50, .88), (.50, .66), (.30, .53), (.05, .36), (.06, .10), (.30, 0), (.54, .10), (.55, .36), (.30, .53)]],
+            '9': [[(.12, .02), (.36, .18), (.52, .48), (.55, .74), (.42, .96), (.24, 1), (.07, .86), (.05, .66), (.18, .48), (.38, .48), (.53, .66)]], 'N': [[(.04, 0), (.04, 1), (.56, 0), (.56, 1)]],
+            'o': [[(.28, .92), (.12, .82), (.12, .60), (.28, .50), (.44, .60), (.44, .82), (.28, .92)], [(.12, .34), (.44, .34)]]}
+
+
+def numerals(text, at, height, right=(1, 0), up=(0, 1), gap=0.80, shake=0.02, seed=4):
+    """A number as strokes for hard.engraved(): at: the middle of its foot, in the two coordinates of the face; right, up: the way the writing runs and stands there; shake:
+    how unsteady the hand was."""
+    rng = np.random.default_rng(seed)
+    r, u, out = unit(np.asarray(right, float)), unit(np.asarray(up, float)), []
+    x = -gap * len(text) / 2 + (gap - 0.60) / 2
+    for ch in text:
+        for ln in _STROKES.get(ch, []):
+            q = np.asarray(ln, float) + rng.normal(0, shake, (len(ln), 2))
+            out.append(np.asarray(at, float) + ((q[:, :1] + x) * r + q[:, 1:] * u) * height)
+        x += gap
+    return out
+
+
+# ------------------------------------------------------------------ the musket
+
+def musket(preview=None, view='front', keep=None):
+    """The imperial soldier's arm, 1.48 m: a smooth bore of 19 mm pinned into a full walnut stock, brass furniture, a steel ramrod, a flat lock with a ringed cock."""
+    S = M.Solids('musket')
+    L = 1060.0
+    # ---- barrel: a moulding at the breech, a long slow taper, a plain crowned muzzle with the bayonet's lug behind it
+    prof = [(-3.4, 15.6), (-2.6, 16.7), (-1.2, 17.2), (4.6, 17.5), (5.8, 16.9), (7.2, 16.7), (30, 16.65), (31.0, 17.2), (32.6, 17.6), (34.2, 17.2), (35.2, 16.6), (120, 15.9), (300, 14.55), (520, 13.35), (760, 12.35), (960, 11.7), (L - 1.6, 11.45), (L - 0.5, 11.1), (L, 10.4)]
+    barrel(S, 'barrel', prof, 9.5, 190, 48, more=' | cut(cyl(1.1, 12, segs=12, axis=y) | move(10,-16,5.0))')
+    S(f'lug = box(12.5,4.8,9) | bevel("vertical or top", 0.8, 2) | move({L - 47},0,12.7) | add(box(19,8.0,3.0) | bevel("vertical or top", 1.0, 2) | move({L - 47},0,10.3)) | mat("barrel")')
+    # ---- the stock: (s, x, z, tilt, up, down, half width, upper and lower power)
+    x0 = L - 98.0
+    k = Gunstock([(-4, x0 + 4, 0, 0, 0.8, 17.4, 14.5, 9, 2.5), (0, x0, 0, 0, 0.8, 17.4, 14.5, 9, 2.5), (60, x0 - 60, 0, 0, 0.9, 17.8, 14.8, 9, 2.5), (300, x0 - 300, 0, 0, 1.1, 19.2, 16.0, 9, 2.5), (560, x0 - 560, 0, 0, 1.4, 21.0, 17.6, 9, 2.5), (612, x0 - 612, 0, 0, 1.4, 21.6, 18.0, 9, 2.5),
+                  (634, x0 - 634, 0, 0, 1.4, 25.6, 19.2, 9, 2.45), (655, x0 - 655, 0, 0, 1.5, 29.4, 20.4, 9, 2.4), (690, x0 - 690, 0, 0, 1.6, 30.6, 20.9, 9, 2.4), (770, x0 - 770, 0, 0, 1.8, 31.0, 20.6, 9, 2.4), (850, 112, 0, 0, 2.2, 32.8, 20.8, 9, 2.5),
+                  (900, 62, 0, 0, 2.8, 35.0, 21.4, 9, 2.7), (955, 7, 0, 0, 3.4, 36.4, 21.8, 9, 2.8), (961.4, 0.6, 0, 0, 4.2, 36.5, 21.8, 7, 2.8), (964.4, -2.4, 0, 0, 16.7, 36.6, 21.8, 2.2, 2.8), (972, -10, 0, 0, 16.6, 36.6, 21.8, 2.2, 2.8),
+                  (999, -37, -2.0, 3, 15.2, 36.0, 21.8, 2.25, 2.8), (1031, -69, -7.5, 9, 14.6, 33.0, 21.3, 2.25, 2.6), (1062, -99, -16.5, 16, 16.6, 26.0, 20.2, 2.25, 2.35), (1094, -130, -27, 19, 18.4, 22.0, 19.2, 2.1, 2.2),
+                  (1118, -153, -35.4, 19.5, 18.2, 22.0, 19.0, 2.05, 2.15), (1129, -163.7, -39.2, 19, 19.4, 22.9, 19.2, 2.0, 2.15), (1138, -172.3, -42.2, 18.5, 25.2, 24.2, 19.5, 1.95, 2.15), (1147, -180.9, -45.1, 18, 32.6, 25.8, 20.0, 1.9, 2.15), (1158, -191.5, -48.5, 17, 38.6, 28.0, 20.6, 1.9, 2.15),
+                  (1186, -219, -57.5, 14, 46.0, 35.0, 21.6, 1.9, 2.15), (1236, -268, -69.0, 11, 52.5, 43.8, 22.8, 1.9, 2.2), (1296, -327.5, -81.0, 9, 57.5, 52.2, 24.2, 1.95, 2.3), (1346, -377, -90.6, 8, 59.8, 59.0, 25.2, 2.0, 2.35),
+                  (1382, -412, -97.0, 8, 61.5, 63.6, 25.8, 2.05, 2.4)], 80, groove((-172, -26), (-268, -52), 5.4, (9.0, 12.0)), 3.2)
+    s = np.unique(np.concatenate([np.linspace(0, 600, 16), np.linspace(600, 700, 15), np.linspace(700, 955, 12), np.linspace(955, 961, 3), np.linspace(961.2, 964.6, 8), np.linspace(966, 975, 4), np.linspace(975, 1118, 18), np.linspace(1118, 1165, 26), np.linspace(1165, 1240, 18), np.linspace(1240, 1378.4, 12)]))
+    S.skin('_wood', k.rings(s))
+    y = 22.4                                                                    # the lock's flat; its face stands a little proud of it
+    lock_y = y + 1.1
+    plate = curve([(68, -8), (65.4, -1.6), (57, 2.4), (38, 3.4), (12, 3.4), (-14, 3.2), (-36, 1.6), (-58, -2.4), (-82, -8.4), (-110, -17.0, 'c'), (-86, -22.4), (-62, -25.6), (-36, -27.4), (-8, -28.0), (20, -27.2), (44, -24.0), (60.5, -17.6)], 5, True)
+    panel = curve([(75, -8), (71.5, 1.8), (60, 6.2), (38, 7.0), (12, 7.0), (-14, 6.8), (-37, 5.0), (-60, 0.8), (-85, -5.4), (-112, -13.0), (-138, -24.5, 'c'), (-112, -25.9), (-87, -28.1), (-62, -30.9), (-36, -32.6), (-8, -33.3), (21, -32.4), (47, -28.7), (66.5, -20.3)], 5, True)
+    rod = lambda x: -16.9 - (x0 - x) * 0.0038                                   # the ramrod's axis under the barrel
+    ry = math.degrees(math.atan(0.0038))
+    chan = f'cyl(4.7, 760, segs=24, axis=x) | rot(0,{-ry:.4f},0) | move({x0 + 30 - 380:.3f},0,{rod(x0 + 30 - 380):.3f})'
+    S(f'stock = _wood | add({side_plate(panel, 10, y, 1.7, -1, 3)}) | add({side_plate(panel, 10, y, 1.7, 1, 3)}) | cut({chan}) | mat("wood")')
+    flint_lock(S, lock_y, dict(plate=plate, bevel=1.7, round=1, pan=(10, 3.2), size=(13.4, 18.0, 11.0), fence=9.0, pan_mat='brass', steel=48.0, lean=7.0, inner=17.9, outer=41.0, pivot=(33.5, -1.6), spring=(57.0, -14.2),
+                               tumbler=(-32.0, -11.0), cock='ring', reach=48.0, tilt=5.0, jaw=(-9.5, 25.0, 11.8), body=9.0, jaw_out=1.0, flint=8.4, edge=7.5))
+    # ---- breech tang with its screw, let into the top of the wrist
+    inlay(S, 'tang', k, [(964.6, 8.6), (968, 8.4), (990, 7.4), (1014, 6.6), (1023, 6.2), (1029, 4.4), (1033, 0.6)], 0.55, 2.4, step=4.0, m=9, rim=0.8, mat='steel')
+    p, u = k.top(np.array([1014.0]), 0.6)
+    S(f'tang_screw = revolve([(0,-3),(4.2,-3),(4.2,0),(3.2,0.8),(0,1.1)], segs=28) | cut(box(12,1.1,1.2) | rot(0,0,28) | move(0,0,1.1)) | rot(0,{k.tilt(p[0], u[0]):.3f},0) | move({p[0, 0]:.3f},0,{p[0, 2]:.3f}) | mat("steel")')
+    # ---- trigger, its plate, the guard
+    inlay(S, 'trigger_plate', k, [(992, 0.6), (996, 3.6), (1002, 5.8), (1046, 5.8), (1052, 3.6), (1056, 0.6)], 0.3, 1.2, True, 4.0, 7, 0.6, 'steel')
+    tr = np.concatenate([curve([(-56, -34, 'c'), (-60.6, -45), (-62.6, -54), (-60.6, -63), (-56.8, -68.6)], 5), curve([(-59.0, -70.0), (-64.4, -65.0), (-68.0, -55.0), (-67.2, -45), (-65.0, -34, 'c')], 5)])
+    S(f'trigger = extrude2d({pts(tr)}, -4.0, 4.0) | bevel("sharp", 1.3, 3) | rot(90,0,0) | mat("steel")')
+    guard(S, k, (866, 968), (1082, 1158), [(-14.5, -41.0), (-20.5, -52.0), (-31.0, -65.5), (-48.0, -74.6), (-68.0, -75.4), (-84.0, -69.0), (-94.0, -58.6), (-101.0, -50.2)],
+          [(0, 0.8), (4, 3.0), (10, 6.4), (18, 4.2), (23, 2.6), (33, 6.0), (60, 6.6), (90, 7.0), ('b0', 7.4), ('b.10', 5.4), ('b.3', 7.0), ('b.5', 9.2), ('b.7', 7.4), ('b.92', 5.6), ('b1', 7.2), ('r14', 7.2), ('r40', 6.0), ('r50', 4.0), ('r55', 3.1), ('r63', 5.4), ('r69', 4.6), ('r77', 0.8)],
+          [(0, 1.0), (20, 1.4), ('b0', 1.6), ('b.08', 1.9), ('b.5', 1.7), ('b.92', 1.9), ('b1', 1.6), ('r77', 1.0)])
+    for i, sg in enumerate((886.0, 1122.0)):
+        p, u = k.under(np.array([sg]), 1.5)
+        a = math.degrees(math.atan2(u[0, 0], u[0, 2]))
+        S(f'guard_screw{i + 1} = revolve([(0,-3),(3.0,-3),(3.0,0),(2.3,0.6),(0,0.8)], segs=22) | cut(box(9,0.9,1) | rot(0,0,{35 + 50 * i}) | move(0,0,0.8)) | rot(0,{a:.3f},0) | move({p[0, 0]:.3f},0,{p[0, 2]:.3f}) | mat("steel")')
+    # ---- brass: butt plate with its tang along the comb, thumb plate, nose cap, ramrod pipes, side plate
+    butt_cap(S, '_heel', k, 1377.0, 0.5, 2.2, 1.6, mat=None)
+    inlay(S, '_tang', k, [(1258, 0.4), (1263, 2.4), (1272, 4.4), (1281, 3.4), (1288, 6.4), (1300, 7.8), (1312, 6.6), (1318, 9.8), (1340, 10.6), (1380, 11.4)], 0.5, 1.8, mat=None)
+    S('butt_plate = _heel | add(_tang) | mat("brass")')
+    p, u = k.top(np.array([1322.0]), 0.6)
+    screw_on(S, 'butt_screw1', p[0], u[0], 3.6, 0.9, 20)
+    e = k.at(np.array([k.span[1]]))
+    c, d = e[0][0], np.array([-math.cos(math.radians(8)), 0, -math.sin(math.radians(8))])
+    for i, h in enumerate((30.0, -44.0)):
+        up = np.array([-math.sin(math.radians(8)), 0, math.cos(math.radians(8))])
+        screw_on(S, f'butt_screw{i + 2}', c + up * h - d * 1.0, d, 4.2, 0.9, 60 - 45 * i)
+    inlay(S, 'thumb_plate', k, [(1056, 0.4), (1062, 2.8), (1069, 6.8), (1080, 8.6), (1092, 8.0), (1099, 5.0), (1107, 0.4)], 0.45, 1.6)
+    S.skin('_nose', k.rings(np.array([-1.3, -1.05, -0.4, 0.6, 12, 24.0, 24.8, 25.1]), np.array([-0.35, 0.2, 0.52, 0.6, 0.6, 0.6, 0.3, -0.4])))
+    S(f'nose_cap = _nose | cut({chan}) | mat("brass")')
+    ri, ro = 4.45, 5.7
+    ring = lambda h, front=0.0: [(ri + 0.6, -h), (ro, -h), (ro + 0.7, -h + 0.9), (ro, -h + 2.0), (ro - 0.1, -h + 4.5), (ro - 0.1, h - 4.5 - front), (ro + front * 0.012, h - 2.0 - front * 0.5), (ro + 0.7 + front * 0.075, h - 0.9), (ro + 0.1 + front * 0.075, h), (ri + 0.6 + front * 0.07, h), (ri, h - 3.0 - front * 0.6), (ri, -h + 1.0), (ri + 0.6, -h)]
+    for i, (px, h, front) in enumerate(((x0 - 76, 46.0, 30.0), (x0 - 268, 17.0, 0.0), (x0 - 452, 17.0, 0.0))):
+        S(f'pipe{i + 1} = revolve({pts(ring(h, front))}, segs=32) | rot(0,{90 - ry:.4f},0) | move({px},0,{rod(px):.3f}) | mat("brass")')
+    # the last pipe goes into the wood: its mouth takes the rod, its tail lies on the swell of the stock
+    inlay(S, 'pipe4_tail', k, [(603, 5.6), (612, 6.4), (632, 7.6), (644, 8.6), (656, 9.0), (668, 7.2), (677, 4.2), (684, 3.0), (692, 4.4), (700, 3.4), (712, 0.4)], 0.55, 1.6, True, 2.2, 13)
+    px = x0 - 616
+    S(f'pipe4 = revolve({pts([(ri + 0.5, -24), (ro - 0.3, -24), (ro, -8), (ro, 12), (ro + 0.8, 13.4), (ro + 0.9, 15.0), (ro + 0.2, 16.4), (ri + 0.6, 16.4), (ri, 15.0), (ri, -23), (ri + 0.5, -24)])}, segs=32) | rot(0,{90 - ry:.4f},0) | move({px},0,{rod(px):.3f}) | mat("brass")')
+    sp = curve([(66, -9.5), (59, -3.0), (50, -2.4), (38, -6.4), (24, -8.0), (6, -6.6), (-12, -4.0), (-26, -2.6), (-38, -5.0), (-50, -9.4), (-64, -11.2), (-80, -13.4), (-104, -20.6, 'c'), (-82, -21.4), (-64, -21.0), (-50, -22.0), (-38, -22.4), (-26, -19.8), (-12, -16.6), (6, -17.2),
+                (24, -17.6), (38, -16.4), (50, -18.0), (60, -16.6)], 4, True)
+    S(f'side_plate = {side_plate(sp, y - 1.5, y + 1.5, 0.7, 1)} | mat("brass")')
+    screw(S, 'side_nail1', (53.0, y + 1.4, -10.0), 5.0, 1.9, 1, slot=-25)
+    screw(S, 'side_nail2', (-33.0, y + 1.4, -12.2), 5.0, 1.9, 1, slot=50)
+    # ---- the ramrod with its button, the barrel's pins, the sling loops
+    a0, a1 = x0 - 700.0, L + 2.0
+    rl = (a1 - a0) / math.cos(math.radians(ry))
+    prof = [(0, 0), (3.6, 0), (3.9, rl * 0.4), (3.9, rl - 20), (4.0, rl - 12), (4.9, rl - 7.0), (6.6, rl - 4.4), (7.3, rl - 3.0), (7.3, rl - 1.4), (6.4, rl - 0.3), (4.8, rl), (0, rl + 0.2)]
+    S(f'ramrod = revolve({pts(prof)}, segs=28) | rot(0,{90 - ry:.4f},0) | move({a0},0,{rod(a0):.3f}) | mat("rod")')
+    for i, px in enumerate((x0 - 40, x0 - 236, x0 - 420, x0 - 800)):
+        sx = k.at(np.array([x0 - px]))
+        flat_pin(S, f'pin{i + 1}', px, -6.6, float(sx[4][0]) * (1 - (6.6 / float(sx[3][0])) ** float(sx[6][0])) ** (1 / float(sx[6][0])))
+    swivel(S, 'swivel_front', (x0 - 172, -10.8), 14.7, 34, 44, 2.1, 9.0)
+    swivel(S, 'swivel_rear', (-9.0, -47.0), 3.6, 31, 42, 2.1, -8.0, eye=4.4)
+    S(f'swivel_lug = extrude2d({pts(curve([(-3.0, -37.0, "c"), (-2.0, -44.0), (-4.4, -51.4), (-9.0, -52.8), (-14.6, -49.4), (-19.6, -44.0), (-15, -37.0, "c")], 5, True))}, -3.4, 3.4) | bevel("sharp", 0.9, 2) | rot(90,0,0) | mat("brass")')
+    return S.build(preview=preview, view=view, keep=keep), dict(stock=k, plate=plate, side=sp, L=L)
+
+
+def screw_on(S, name, p, u, r, h, slot, mat='steel'):
+    """A countersunk wood screw seen from outside: at p, looking along u in the xz plane."""
+    a = math.degrees(math.atan2(u[0], u[2]))
+    S(f'{name} = revolve([(0,-3),({r},-3),({r},{-0.1}),({r * 0.72:.3f},{h * 0.7:.3f}),(0,{h})], segs=26) | cut(box({r * 3},{r * 0.27:.3f},{h * 1.1:.3f}) | rot(0,0,{slot}) | move(0,0,{h})) | rot(0,{a:.3f},0) | move({p[0]:.3f},{p[1]:.3f},{p[2]:.3f}) | mat("{mat}")')
+
+
+# ------------------------------------------------------------------ the blunderbuss
+
+def _serpent():
+    """The side plate of the blunderbuss: a sea serpent sawn from sheet brass; its outline and the lines cut into it, in (x, z)."""
+    c = curve([(-105, -27.0), (-95, -20.0), (-81, -14.0), (-66, -14.6), (-51, -20.5), (-40, -20.8), (-31, -14.5), (-20, -7.0), (-7, -6.8), (5, -14.0), (16, -18.6), (26, -15.8), (34, -9.2), (41, -5.6)], 7)
+    u = np.linspace(0, 1, len(c))
+    T = unit(np.gradient(c, axis=0))
+    N = np.stack([-T[:, 1], T[:, 0]], 1)
+    w = along([(0, 0.5), (.06, 1.7), (.2, 3.1), (.36, 4.3), (.47, 6.2), (.53, 5.8), (.62, 4.9), (.76, 5.2), (.90, 6.2), (.96, 5.4), (1, 5.0)], u)
+    a, b = c + N * w[:, None], c - N * w[:, None]
+    head = curve([(43.0, 0.4), (46.5, 2.6), (50.0, 2.2), (54.5, -0.6), (59.0, -2.4), (60.6, -4.2), (59.2, -5.8), (54.0, -6.6), (49.6, -8.0, 'c'), (53.4, -9.8), (56.6, -12.8), (55.6, -15.4), (52.0, -15.6), (47.0, -13.0), (42.4, -11.6)], 4)
+    def fin(x0, x1, h, m):                                                      # a saw-toothed crest along the back
+        q = a[(a[:, 0] > x0) & (a[:, 0] < x1)]
+        n = N[(a[:, 0] > x0) & (a[:, 0] < x1)]
+        t = np.linspace(0, 1, len(q))
+        return q + n * (h * np.sin(t * math.pi) ** 0.7 * (0.55 + 0.45 * ((t * m) % 1.0)))[:, None]
+    back = np.concatenate([a[a[:, 0] <= -27], fin(-27, 0, 4.6, 3), a[(a[:, 0] >= 0) & (a[:, 0] < 40)]])
+    o = np.concatenate([back, head, b[::-1][b[::-1][:, 0] < 40.5]])
+    cuts = [curve([c[i] - N[i] * w[i] * 0.80, c[i] - N[i] * w[i] * 0.25 + T[i] * 1.8, c[i] + N[i] * w[i] * 0.45 + T[i] * 0.6], 4) for i in range(7, len(c) - 8, 3) if abs(c[i, 0] + 31) > 8 and abs(c[i, 0] - 34) > 8]
+    eye = np.array([(49.6 + 1.0 * math.cos(q), -1.2 + 1.0 * math.sin(q)) for q in np.linspace(0, 2 * math.pi, 9)])
+    return o, cuts + [eye, eye * 0.6 + np.array([49.6, -1.2]) * 0.4, curve([(44.6, -0.8), (46.4, -5.0), (44.6, -9.8)], 5), np.array([(57.6, -3.4), (58.4, -4.0)])]
+
+
+def blunderbuss(preview=None, view='front', keep=None):
+    """A deck gun, 78 cm: a cast brass barrel, eight-sided at the breech and opening into an oval bell with a rope cast round its lip; a short club butt, its cracked wrist
+    whipped with tarred cord."""
+    S = M.Solids('blunderbuss')
+    L = 420.0
+    n = 64
+    th = np.arange(n) / n * 2 * math.pi
+    eight = 1 / np.cos((th + math.pi / 8) % (math.pi / 4) - math.pi / 8)
+    ring = lambda x, r, sy=1.0, sz=1.0: np.stack([np.full(n, float(x)), r * np.cos(th) * sy, r * np.sin(th) * sz], 1)
+    S.skin('_eight', [ring(x, np.minimum(a * eight, a * 1.0824 - 0.35)) for x, a in ((-3.4, 17.0), (-2.8, 17.9), (-1.6, 18.55), (60, 18.15), (122.6, 17.6), (123.6, 17.2), (124.0, 16.4))])
+    wide = lambda x: (1 + 0.17 * ease(285, L - 4, x), 1 - 0.05 * ease(285, L - 4, x))
+    out = [(119, 15.0), (124.6, 17.6), (126.4, 18.9), (128.8, 19.3), (131.0, 18.7), (132.4, 17.0), (134.0, 16.6), (137, 16.5), (138.6, 17.3), (140.4, 17.5), (142, 17.0), (143.2, 16.1), (150, 15.95), (200, 15.1), (250, 14.6), (285, 14.55),
+           (310, 15.0), (332, 16.4), (352, 18.7), (370, 21.7), (386, 25.0), (398, 27.9), (404, 29.4), (405.6, 30.9), (408.4, 31.3), (410.6, 30.9), (412.0, 30.6), (416.4, 31.6), (418.6, 31.4), (L, 30.2)]
+    S.skin('_tube', [ring(x, r, *wide(x)) for x, r in out])
+    inn = [(L + 2, 29.4), (L - 0.3, 27.9), (L - 2.4, 26.9), (L - 8, 25.0), (L - 20, 21.8), (L - 36, 18.4), (L - 55, 15.7), (L - 80, 13.9), (L - 120, 13.1), (L - 240, 13.0), (L - 248, 6.0)]
+    S.skin('_bore', [ring(x, r, *(np.array(wide(x)) ** 1.0)) for x, r in inn])
+    S('barrel = _eight | add(_tube) | cut(_bore) | cut(cyl(1.2, 12, segs=12, axis=y) | move(9,-17.5,3.6)) | mat("barrel")')
+    rope_ring(S, 'lip', L - 4.8, 31.2 * wide(L)[0], 31.2 * wide(L)[1], 4.0, 26, per=6, deep=0.30, mat='barrel')
+    # ---- the stock
+    k = Gunstock([(-4, 292, 0, 0, 0.8, 23.0, 18.0, 9, 2.5), (0, 288, 0, 0, 0.8, 23.0, 18.0, 9, 2.5), (60, 228, 0, 0, 1.0, 23.3, 18.6, 9, 2.5), (112, 176, 0, 0, 1.4, 24.2, 20.2, 9, 2.5), (132, 156, 0, 0, 1.6, 28.2, 21.4, 9, 2.45), (152, 136, 0, 0, 1.8, 31.6, 22.3, 9, 2.45),
+                  (210, 78, 0, 0, 2.6, 34.2, 23.2, 9, 2.6), (283, 5, 0, 0, 3.6, 37.0, 23.7, 9, 2.8), (287.4, 0.6, 0, 0, 4.4, 37.0, 23.7, 7, 2.8), (290.6, -2.6, 0, 0, 18.1, 37.0, 23.7, 2.45, 2.8), (299, -11, 0, 0, 18.0, 36.8, 23.6, 2.4, 2.8),
+                  (326, -38, -2.4, 5, 16.6, 34.8, 23.3, 2.35, 2.7), (355, -66.5, -8.2, 14, 16.2, 29.8, 22.2, 2.25, 2.5), (384, -94, -17.5, 21, 17.0, 24.6, 20.9, 2.2, 2.3), (412, -119.6, -28.8, 25, 18.0, 21.8, 19.8, 2.1, 2.2), (438, -143, -40.2, 25, 18.2, 22.0, 19.5, 2.05, 2.15),
+                  (452, -155.8, -45.9, 24, 19.6, 23.6, 19.8, 2.0, 2.15), (462, -165.0, -49.8, 22.5, 25.6, 25.4, 20.3, 1.95, 2.15), (473, -175.2, -53.8, 21, 33.4, 28.4, 21.1, 1.9, 2.15), (500, -200.8, -62.6, 17, 40.0, 37.2, 22.6, 1.9, 2.15), (540, -239.4, -73.0, 13, 43.5, 47.0, 24.2, 1.95, 2.2),
+                  (590, -288.4, -83.0, 9.5, 49.5, 54.0, 25.2, 2.0, 2.3), (636, -334, -89.6, 7, 57.5, 61.0, 26.0, 2.05, 2.35), (664, -361.8, -92.6, 5.5, 63.0, 67.0, 26.4, 2.05, 2.4)], 72, groove((-170, -33), (-262, -58), 5.0, (9.0, 12.0)), 7.0)
+    s = np.unique(np.concatenate([np.linspace(0, 100, 5), np.linspace(108, 160, 14), np.linspace(170, 283, 6), np.linspace(283.4, 291, 9), np.linspace(293, 440, 22), np.linspace(440, 500, 28), np.linspace(500, 654, 16), 654 + 9.9 * np.sin(np.linspace(0, math.pi / 2, 5))]))
+    S.skin('_wood', k.rings(s[s <= 664]))
+    y = 24.2
+    lock_y = y + 1.0
+    plate = curve([(57, -9), (54.6, -2.8), (46.5, 1.6), (30, 2.8), (8, 2.6), (-14, 2.2), (-34, 0.4), (-52, -4.2), (-71, -11.6), (-91, -22.6, 'c'), (-74, -26.6), (-53, -28.6), (-30, -29.4), (-6, -29.6), (18, -28.6), (38, -25.4), (51, -18.6)], 5, True)
+    panel = curve([(64, -9), (60.8, 0.6), (49, 5.8), (30, 6.8), (8, 6.6), (-14, 6.0), (-36, 4.0), (-56, -0.8), (-76, -8.6), (-97, -19.0), (-117, -31.0, 'c'), (-94, -31.4), (-73, -32.6), (-52, -33.9), (-30, -34.7), (-6, -34.9), (19, -33.8), (41, -30.2), (56.6, -21.4)], 5, True)
+    rod = -21.6
+    chan = f'cyl(5.0, 176, segs=24, axis=x) | move(230,0,{rod})'
+    S(f'stock = _wood | add({side_plate(panel, 10, y, 2.2, -1, 4)}) | add({side_plate(panel, 10, y, 2.2, 1, 4)}) | cut({chan}) | mat("wood")')
+    flint_lock(S, lock_y, dict(plate=plate, bevel=2.8, round=4, crown=1.2, pan=(9.0, 2.6), size=(12.6, 17.5, 10.6), fence=8.4, pan_mat='steel', steel=45.0, lean=8.5, inner=19.4, outer=42.4, pivot=(31.4, -2.4), spring=(47.0, -15.0),
+                               tumbler=(-31.0, -12.2), cock='swan', reach=47.0, tilt=6.0, jaw=(-9.5, 24.0, 11.6), body=9.0, jaw_out=0.8, flint=9.0, edge=7.0, boss=12.6, seed=9, bend=3.1))
+    # ---- tang, trigger, guard
+    inlay(S, 'tang', k, [(290.8, 7.6), (296, 8.6), (318, 8.0), (334, 7.4), (343, 6.6), (349, 4.6), (354, 0.6)], 0.6, 2.6, step=4.0, m=9, rim=0.9, mat='steel')
+    p, u = k.top(np.array([334.0]), 0.7)
+    screw_on(S, 'tang_screw', p[0], u[0], 4.4, 1.2, 65)
+    inlay(S, 'trigger_plate', k, [(312, 0.6), (316, 3.8), (322, 6.2), (364, 6.2), (370, 3.8), (374, 0.6)], 0.3, 1.2, True, 4.0, 7, 0.6, 'steel')
+    tr = np.concatenate([curve([(-48, -36, 'c'), (-52.4, -47), (-54.8, -56), (-52.6, -65.4), (-48.4, -71.4)], 5), curve([(-50.6, -73.0), (-56.4, -67.4), (-60.4, -57.0), (-59.4, -47), (-57.0, -36, 'c')], 5)])
+    S(f'trigger = extrude2d({pts(tr)}, -4.6, 4.6) | bevel("sharp", 1.4, 3) | rot(90,0,0) | mat("steel")')
+    guard(S, k, (186, 288), (398, 440), [(-5.0, -45.0), (-10.0, -56.0), (-21.0, -69.0), (-38.0, -78.4), (-57.0, -79.6), (-73.0, -74.4), (-85.0, -65.4), (-94.0, -57.0)],
+          [(0, 0.8), (4, 2.6), (9, 5.2), (14, 6.6), (19, 5.4), (23, 3.4), (26, 5.6), (30, 6.4), (60, 7.4), (92, 8.2), ('b0', 8.6), ('b.10', 6.6), ('b.3', 9.0), ('b.5', 11.6), ('b.7', 9.4), ('b.92', 6.8), ('b1', 7.8), ('r14', 7.2), ('r28', 5.6), ('r35', 4.0), ('r42', 1.0)],
+          [(0, 1.0), (20, 1.5), ('b0', 1.8), ('b.08', 2.1), ('b.5', 1.9), ('b.92', 2.1), ('b1', 1.7), ('r42', 1.0)])
+    p, u = k.under(np.array([216.0]), 1.7)
+    screw_on(S, 'guard_screw1', p[0], u[0], 3.4, 0.8, 30)
+    # ---- brass: butt plate, serpent, nose, band, the one pipe of the ramrod
+    butt_cap(S, '_heel', k, 652.0, 0.7, 2.4, -1.2, mat=None, soft=1.0)
+    inlay(S, '_toe', k, [(600, 0.4), (606, 3.2), (614, 6.2), (624, 7.4), (632, 6.0), (638, 9.6), (654, 11.6)], 0.7, 1.8, mat=None)
+    S('butt_plate = _heel | add(_toe) | mat("brass")')
+    p, u = k.top(np.array([622.0]), 0.8)
+    screw_on(S, 'butt_screw1', p[0], u[0], 3.8, 1.1, 20)
+    e = k.at(np.array([k.span[1]]))
+    a = math.radians(5.5)
+    c, d, up = e[0][0], np.array([-math.cos(a), 0, -math.sin(a)]), np.array([-math.sin(a), 0, math.cos(a)])
+    for i, h in enumerate((34.0, -40.0)):
+        screw_on(S, f'butt_screw{i + 2}', c + up * h + d * 1.2, d, 4.6, 1.4, 15 + 70 * i)
+    sp, _ = _serpent()
+    slab(S, 'side_plate', sp, y - 1.0, y + 1.9, (0.0, 0.9), 1.3, 2, mat='brass', side=1)
+    screw(S, 'side_nail1', (34.0, y + 1.8, -9.6), 5.0, 2.0, 1, slot=-65)
+    screw(S, 'side_nail2', (-31.0, y + 1.8, -14.2), 5.0, 2.0, 1, slot=20)
+    chan2 = f'cyl(5.0, 176, segs=24, axis=x) | move(230,0,{rod})'
+    S.skin('_nose', k.rings(np.array([-1.3, -1.05, -0.4, 0.6, 12, 18.0, 18.8, 19.1]), np.array([-0.35, 0.2, 0.6, 0.8, 0.8, 0.8, 0.4, -0.4])))
+    S(f'nose_cap = _nose | cut({chan2}) | mat("brass")')
+    band(S, '_hoop', k, 66, 82, 14.75, 1.7, 0.7, mat='brass')
+    S(f'hoop = _hoop | cut({chan2}) | mat("brass")')
+    px = 158.0
+    ri, ro = 4.75, 6.2
+    S(f'pipe = revolve({pts([(ri + 0.5, -24), (ro - 0.3, -24), (ro, -8), (ro, 10), (ro + 0.9, 11.6), (ro + 1.1, 13.6), (ro + 0.3, 15.4), (ri + 0.7, 15.4), (ri, 14.0), (ri, -23), (ri + 0.5, -24)])}, segs=32) | rot(0,90,0) | move({px},0,{rod}) | mat("brass")')
+    inlay(S, 'pipe_tail', k, [(110, 5.8), (122, 7.0), (140, 8.6), (152, 9.2), (163, 7.0), (170, 4.0), (177, 0.4)], 0.6, 1.7, True, 2.2, 13)
+    prof = [(0, 0), (4.2, 0), (4.2, 190), (4.0, 207), (0, 207)]
+    S(f'ramrod = revolve({pts(prof)}, segs=22) | rot(0,90,0) | move(140,0,{rod}) | mat("rod")')
+    tip = [(0, -2), (4.3, -2), (4.6, -1.4), (4.6, 4), (4.25, 5.0), (4.25, 9), (5.2, 13.0), (5.9, 16.0), (5.9, 17.6), (5.2, 18.6), (0, 18.9)]
+    S(f'rod_tip = revolve({pts(tip)}, segs=26) | rot(0,90,0) | move(336,0,{rod}) | mat("brass")')
+    for i, px in enumerate((196.0,)):
+        sx = k.at(np.array([288 - px]))
+        flat_pin(S, f'pin{i + 1}', px, -7.0, float(sx[4][0]) * (1 - (7.0 / float(sx[3][0])) ** float(sx[6][0])) ** (1 / float(sx[6][0])), 1.7)
+    # ---- the ring it was lashed by, and the whipping over the crack
+    p, u = k.under(np.array([574.0]), 0.0)
+    hanging_ring(S, 'sling_ring', p[0], u[0], 15.0, 2.3, 9.0)
+    cord = whipping(S, 'whipping', k, 402.0, 442.0, 1.25, over=(-math.pi / 2, 0.42, 2.0))
+    return S.build(preview=preview, view=view, keep=keep), dict(stock=k, plate=plate, cord=cord, L=L, rod=rod)
+
+
+def recipe_musket():
+    """Issued, numbered, cleaned by drill: bright barrel and brass, oiled walnut; worn where it is carried, grounded and fired."""
+    parts, at = musket()
+    along_x = (1, 0, 0)
+    k = at['stock']
+    vent, pan = (8.0, -17.0, 5.0), (10.0, -33.0, 3.0)
+    seam = lambda t: np.exp(-((t.p[:, 2] - 1.5) / 3.2) ** 2) * (t.p[:, 0] > 2)          # damp stays along the edge of the wood
+    barrel_ = iron(0.20, 0.62, along=along_x, marks=130, seed=3, wet=lambda t: 0.75 * seam(t) * H.step(0.35, 0.65, t.noise(34, 3, 50, (along_x, 3))) + near((vent, 16, 0.8))(t),
+                   rub=near(((250, 0, 14), (130, 30, 30), 0.8), ((820, 0, 10), (90, 30, 30), 0.6)))
+    barrel_ = sooted(barrel_, [(vent, 15, ((0.3, -0.2, 1), 1.5), 0.95), ((1062, 0, 0), 9, None, 0.75)])
+    lock_ = iron(0.20, 0.40, marks=70, seed=11, wet=near((pan, (22, 20, 14), 0.75), ((-80, -24, -16), (26, 8, 8), 0.35)))
+    lock_ = sooted(lock_, [((12, -30, 2), 17, ((0.2, 0, 1), 1.7), 0.80)])
+    brass_ = yellow(0.20, 0.46, marks=60, seed=21)
+    plate_ = H.engraved(iron(0.20, 0.38, marks=80, seed=12, wet=near((pan, (24, 20, 15), 0.7), ((-92, -24, -18), (30, 8, 8), 0.4))), [inset(at['plate'], 3.0)], 0.12, 0.34)
+    plate_ = sooted(plate_, [((11, -24, -3), 15, ((0.4, 0, -1), 1.4), 0.75)])
+    wood_ = timber(heart=(0, 165, -78), seed=2)
+    wood_ = H.engraved(wood_, numerals('147', (-322, -96), 17.0, gap=0.88), 0.55, 0.85)
+    rail = [np.stack([k.at(q)[0][:, 0], 0 * q - 5.2], 1) for q in [np.linspace(30, 606, 60)]]
+    wood_ = H.engraved(H.engraved(wood_, rail, 0.32, 0.55, 1, -1), rail, 0.32, 0.55, 1, 1)
+    wood_ = carved(wood_, curve([(10, 9.4, 'c'), (-30, 10.4), (-62, 12.2), (-78, 9.6), (-90, 4.0), (-102, 0), (-90, -4.0), (-78, -9.6), (-62, -12.2), (-30, -10.4), (10, -9.4, 'c')], 8, True), 0.55, 1.4)
+    wood_ = handled(wood_, near(((-135, 0, -32), (46, 40, 34), 0.95), ((235, 0, -16), (105, 40, 30), 0.80), ((-265, 0, -34), (70, 40, 30), 0.55)))
+    wood_ = sooted(wood_, [((8, -20, 7), 13, ((-0.5, 0, 1), 1.6), 0.55)])
+    wood_ = scraped(wood_, lambda t: H.step(-120, -150, t.p[:, 2]) + H.step(-370, -412, t.p[:, 0]) * 0.7, 90, 16, 0.22, None, 1.0, 0.16, None, 0.75, 1)
+    butt_ = scraped(yellow(0.26, 0.42, marks=90, seed=23, wet=near(((-414, 0, -150), (20, 30, 24), 0.6))), lambda t: 0.35 + 0.65 * H.step(-110, -150, t.p[:, 2]), 240, 20, 0.15, (0, 0.3, 1), 0.7, 0.05, (0.80, 0.56, 0.23), 0.25, 2)
+    butt_ = H.engraved(butt_, numerals('147', (-352, 0), 6.0, right=(0, -1), up=(1, 0), gap=0.86, seed=8), 0.12, 0.28, 2, 1)
+    thumb_ = H.engraved(yellow(0.14, 0.54, marks=60, seed=25, rub=near(((-116, 0, -4), 20, 0.9))), numerals('147', (-119.5, 0), 6.6, right=(0, -1), up=(1, 0), gap=0.86, seed=9), 0.12, 0.28, 2, 1)
+    looks = dict(barrel=barrel_, steel=lock_, brass=brass_, wood=wood_, rod=iron(0.12, 0.50, along=along_x, marks=90, seed=31, rub=near(((1030, 0, -17), (50, 20, 20), 0.8))), iron=iron(0.45, 0.42, marks=20, seed=41, wet=lambda t: 0.4 * t.hollow2 + 0.15),
+                 leather=H.leather((0.075, 0.036, 0.018), 0.6), flint=H.flint(), lock_plate=plate_, butt_plate=butt_, thumb_plate=thumb_, pan=sooted(yellow(0.35, 0.45, marks=30, seed=27), [((10, -34, 2), 13, None, 1.0)]),
+                 frizzen=sooted(scraped(iron(0.22, 0.58, marks=40, seed=13), lambda t: H.step(0.2, 0.6, -t.n[:, 0]) * H.step(10, 18, t.p[:, 2]), 170, 26, 0.10, (0.12, 0, 1), 0.10, 0.03, (0.62, 0.61, 0.59), 0.0, 3), [((8, -30, 5), 13, None, 0.75)]))
+    fine = [q for q in parts if q.startswith(('pin', 'guard_screw', 'butt_screw', 'swivel_front_screw', 'swivel_rear_screw', 'tang_screw'))]
+    return dict(parts=parts, looks=looks, grip=(-128.0, -31.0), size=2048, reach=0.035, grime=0.85,
+                moving=('cock', 'frizzen', 'top_jaw', 'jaw_screw', 'flint', 'leather', 'tumbler_screw', 'trigger', 'ramrod'), fine=fine,
+                density={'lock_plate': 2.0, 'cock': 1.6, 'frizzen': 1.6, 'pan': 1.6, 'top_jaw': 1.4, 'jaw_screw': 1.4, 'tumbler_screw': 1.6, 'frizzen_spring': 1.5, 'flint': 1.4, 'leather': 1.4, 'thumb_plate': 1.7, 'side_plate': 1.2, 'butt_plate': 1.15, 'ramrod': 0.8},
+                close=[dict(turn=(12, 0, 10), at=(-10, -25, 6), span=215, tall=0.60, label='Schloss'), dict(turn=(10, 0, 14), at=(-285, -15, -76), span=330, tall=0.50, label='Kolben mit Gestellnummer'),
+                       dict(turn=(16, 0, 164), at=(-40, 20, -18), span=300, tall=0.46, label='Gegenseite'), dict(turn=(14, 0, -40), at=(985, 0, -6), span=210, tall=0.46, label='Muendung, Bajonetthalter, Ladestock')])
+
+
+RECIPES = {'Musket': recipe_musket}
