@@ -17,6 +17,7 @@ import scipy.sparse as sp
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from scipy import ndimage
+from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import ConvexHull, cKDTree
 
 import cloth as C
@@ -27,14 +28,16 @@ import skin as K
 import tailor as T
 from tailor import unit
 
-# rough: roughness; fold: thickness of a doubled edge; hem: its width; streak: how uneven the threads are (warp, weft); fuzz: isotropic grain; twill
+# rough: roughness; fold: thickness of a doubled edge; hem: its width; step: how much of a fold shows beside it; pucker: waves along a seam;
+# seam: plain (pressed open: a fine line), felled (one side laid over the other and stitched down), lapped (leather: a cut edge, two rows of thread);
+# streak: how uneven the threads are (warp, weft); fuzz: isotropic grain; twill
 SURFACE = {
-    'linen': dict(rough=0.86, fold=0.0009, hem=0.012, streak=(0.16, 0.13), fuzz=0.05, twill=0.0, crinkle=0.00022),
-    'cotton': dict(rough=0.84, fold=0.0008, hem=0.012, streak=(0.07, 0.06), fuzz=0.05, twill=0.0, crinkle=0.00015),
-    'silk': dict(rough=0.42, fold=0.0005, hem=0.006, streak=(0.05, 0.02), fuzz=0.02, twill=0.0, crinkle=0.00005),
-    'wool': dict(rough=0.93, fold=0.0018, hem=0.010, streak=(0.05, 0.05), fuzz=0.16, twill=0.05, crinkle=0.0),
-    'canvas': dict(rough=0.88, fold=0.0014, hem=0.018, streak=(0.10, 0.10), fuzz=0.06, twill=0.12, crinkle=0.00016),
-    'leather': dict(rough=0.52, fold=0.0012, hem=0.006, streak=(0.0, 0.0), fuzz=0.05, twill=0.0, crinkle=0.0),
+    'linen': dict(rough=0.86, fold=0.0009, hem=0.012, step=0.00045, pucker=0.0008, seam='felled', streak=(0.16, 0.13), fuzz=0.05, twill=0.0, crinkle=0.00022),
+    'cotton': dict(rough=0.84, fold=0.0008, hem=0.012, step=0.00040, pucker=0.0007, seam='felled', streak=(0.07, 0.06), fuzz=0.05, twill=0.0, crinkle=0.00015),
+    'silk': dict(rough=0.42, fold=0.0005, hem=0.006, step=0.00022, pucker=0.0006, seam='plain', streak=(0.05, 0.02), fuzz=0.02, twill=0.0, crinkle=0.00005),
+    'wool': dict(rough=0.93, fold=0.0018, hem=0.007, step=0.00060, pucker=0.0002, seam='plain', streak=(0.05, 0.05), fuzz=0.16, twill=0.05, crinkle=0.0),
+    'canvas': dict(rough=0.88, fold=0.0014, hem=0.018, step=0.00075, pucker=0.0006, seam='felled', streak=(0.10, 0.10), fuzz=0.06, twill=0.12, crinkle=0.00016),
+    'leather': dict(rough=0.52, fold=0.0012, hem=0.006, step=0.00080, pucker=0.0, seam='lapped', streak=(0.0, 0.0), fuzz=0.05, twill=0.0, crinkle=0.0),
 }
 SURFACE['sole leather'] = SURFACE['leather']
 SWATCHES = {'brass': ((0.74, 0.58, 0.30), 0.32, 1.0), 'iron': ((0.36, 0.35, 0.34), 0.48, 1.0), 'steel': ((0.62, 0.62, 0.62), 0.28, 1.0), 'gold': ((0.86, 0.66, 0.30), 0.26, 1.0),
@@ -72,8 +75,9 @@ def edges_of(q):
 
 
 class Outfit:
-    def __init__(self, fit, name, out, size=2048, seed=1):
-        self.f, self.b, self.name, self.out, self.size, self.seed = fit, fit.b, name, out, size, seed
+    def __init__(self, fit, name, out, size=2048, seed=1, peek=0.07):
+        """peek: how far (m, along the skin) one can look into an opening. Skin further inside is left out of the game's body: it is not there to come through."""
+        self.f, self.b, self.name, self.out, self.size, self.seed, self.peek = fit, fit.b, name, out, size, seed, peek
         self.g, self.look, self.solids = [], [], []
 
     def add(self, garment, plan=None, **look):
@@ -275,15 +279,18 @@ class Outfit:
         faces = [[i for i, _ in B.faces[j]] for j in B.groups['body']]
         used = np.unique(np.concatenate(faces))
         nb = C.vertex_normals(self.b.v, K.triangulate(faces))
-        v = np.zeros(len(self.b.v), bool)
-        v[used] = escapes(tree, self.b.v[used], nb[used], dirs, off=0.0003)
+        v, bare = np.zeros(len(self.b.v), bool), np.zeros(len(self.b.v), bool)
+        v[used] = escapes(tree, self.b.v[used], nb[used], dirs, off=-0.004)       # from inside: where cloth lies tight, it can be a hair under the skin
+        bare[used] = escapes(tree, self.b.v[used], nb[used], np.array([[0, 0, 1.0]]), reach=2.0, off=-0.004)
+        e = np.concatenate([np.stack([f, np.roll(f, -1)], 1) for f in map(np.array, faces)])
+        way = sp.csr_matrix((np.linalg.norm(self.b.v[e[:, 0]] - self.b.v[e[:, 1]], axis=1) / 2 + 1e-6, (e[:, 0], e[:, 1])), (len(v), len(v)))
+        v &= dijkstra(way + way.T, indices=np.nonzero(bare)[0], min_only=True, limit=self.peek + 0.03) < self.peek
         open_ = v.astype(float)
-        for _ in range(1):
-            w = v.copy()
-            for f in faces:
-                if v[f].any():
-                    w[f] = True
-            v = w
+        w = v.copy()
+        for f in faces:
+            if v[f].any():
+                w[f] = True
+        v = w
         for g in self.g:                                                        # a foot in a boot has given way to the sole; nobody may meet it there
             if g.name == 'boots':
                 v &= ~((self.b.leg_t > 1.9) & (self.b.region['leg'] + self.b.region['foot'] > 0.5))
@@ -314,7 +321,7 @@ class Outfit:
     def bones(self, x, arms, legs, near=160, soft=0.028):
         """Bone weights as a smooth field in space: the skin around the place, evened out over a few centimetres. Every layer reads the same field, so
         what lies on one another moves as one and nothing comes through. arms, legs: which limb the point belongs to; a sleeve beside the trunk
-        does not listen to the trunk, a trouser leg not to the other leg."""
+        does not listen to the trunk, a trouser leg not to the other leg. soft: how widely (m) it evens out, one number or one per point."""
         b = self.b
         if not hasattr(self, '_skin'):
             on = np.nonzero(b.is_body)[0]
@@ -325,7 +332,7 @@ class Outfit:
                               arm=np.clip(b.region['arm'] + b.region['hand'], 0, 1)[on], leg=np.clip(b.region['leg'] + b.region['foot'], 0, 1)[on])
         k_ = self._skin
         d, i = k_['tree'].query(x, near)
-        k = np.exp(-(d ** 2 - d[:, :1] ** 2) / (2 * soft ** 2)) * k_['area'][i]
+        k = np.exp(-(d ** 2 - d[:, :1] ** 2) / (2 * np.reshape(soft, (-1, 1)) ** 2)) * k_['area'][i]
         k *= 1 - F.smoothstep(0.72, 0.96, np.abs(k_['arm'][i] - arms[:, None])) * 0.9999
         k *= 1 - F.smoothstep(0.5, 0.9, np.minimum(legs[:, None], k_['leg'][i])) * (k_['side'][i] != np.sign(x[:, 1:2])) * 0.9999
         k /= np.maximum(k.sum(1, keepdims=True), 1e-30)
@@ -337,6 +344,12 @@ class Outfit:
             n1 = L['S'].shape[0]
             at = lambda k: np.asarray(L['S'] @ g.p.a[k].astype(float)).ravel()
             W = self.bones(g.x[:n1], at('arms'), at('legs'))
+            if 'robe' in g.p.a:                                                 # what hangs mixes both legs and swings from the hips
+                m = np.nonzero(at('robe') > 1e-4)[0]
+                free, root = at('free')[m, None], np.asarray(L['S'] @ g.p.a['root'])[m]
+                none = np.zeros(len(m))
+                own = self.bones(g.x[m], none, none, 700, np.maximum(at('soft')[m], 0.028))
+                W[m] = own * (1 - free) + self.bones(root, none, none, 700, 0.10) * free
             q = L['q']
             e = np.unique(np.sort(np.concatenate([q[:, [0, 1]], q[:, [1, 2]], q[:, [2, 3]], q[:, [3, 0]]]), 1), axis=0)
             A = sp.csr_matrix((np.ones(2 * len(e)), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), (n1, n1))
@@ -462,7 +475,7 @@ class Outfit:
             out.append(u)
         c = P[off:off + 4]
         self.swatch = {k: (c[0] + (c[1] - c[0]) * i / n, (c[1] - c[0]) / n, c[3] - c[0]) for i, k in enumerate(names)}
-        fill = area(P) * 7 / 2
+        fill = area(P) * 7
         print(f'  atlas: {self.metre / self.size * 1000:.2f} mm per texel at {self.size}, about {fill * 100:.0f}% used')
         return out
 
@@ -534,6 +547,7 @@ class Outfit:
         b = np.cross(n, t)
         hi = unit(A[:, 3:6])
         ts = np.stack([(hi * t).sum(1), (hi * b).sum(1), np.maximum((hi * n).sum(1), 0.15)], 1)
+        ts[:, :2] *= np.minimum(1, 1.4 * ts[:, 2] / np.maximum(np.hypot(ts[:, 0], ts[:, 1]), 1e-9))[:, None]
         ts[~ok] = (0, 0, 1)
         col, rough, metal, h = self._paint(on, gid, A, U, lines, mpp)
         hd, _ = jit.dilate(_full(h[:, None], on, size), on, 4)
@@ -581,11 +595,10 @@ class Outfit:
         vis_u, vis_c = np.unique(kt, return_counts=True)
         border = np.isin(kt, vis_u[vis_c == 1])
         is_panel, is_open = np.isin(kt, panel_edge), np.isin(key(e), open_)
-        fl = {m: (L['S'] @ (v > 0.99).astype(float)) > 0.99 for m, v in g.p.flags.items()}
         tied = sewn[:n1].copy()
         if g.parent is not None:
             tied |= g.tied[:n1] >= 0
-        front = fl.get('seam_front', np.zeros(n1, bool))
+        front, over = T.on_line(g, 'seam_front'), self._sides(g)[np.nonzero(np.repeat(seen, 4))[0]]
         for i in np.nonzero(border)[0]:
             a, b_ = d[i]
             if not is_panel[i]:
@@ -597,7 +610,7 @@ class Outfit:
             elif is_open[i]:
                 c = 4
             else:
-                c = 1
+                c = 5 if over[i] else 1
             lines.append((pk[et[i, 0]], pk[et[i, 1]], c))
         # one vertex per (vertex, uv)
         pair = q.ravel().astype(np.int64) * len(pk) + t.ravel()
@@ -626,7 +639,8 @@ class Outfit:
             inu[r] = unit(inu[r])
             back = np.full(len(V), -1)
             back[r] = np.arange(len(r))
-            m1, m2 = len(V), len(V) + len(r)
+            m0 = len(V)
+            m1, m2 = m0 + len(r), m0 + 2 * len(r)
             deep = 0.012
             nl = C.vertex_normals(V, tri)                                       # of the game's mesh itself: the fold has to lie behind that one
             tree, face_n = BVHTree.FromPolygons(V.tolist(), tri.tolist()), unit(np.cross(V[tri[:, 1]] - V[tri[:, 0]], V[tri[:, 2]] - V[tri[:, 0]]))
@@ -635,18 +649,35 @@ class Outfit:
                 h, _, k, _ = tree.find_nearest(Vector(V[i] + inn[i] * deep))
                 m = nl[tri[k]].sum(0) + face_n[k]
                 tip[a] = np.array(h) - m / max(np.linalg.norm(m), 1e-9) * (th * 0.9 + 0.0004)
-            V = np.concatenate([V, V[r] - unit(nl[r]) * th, tip])
-            U = np.concatenate([U, U[r] + inu[r] * 0.002 / self.metre, U[r] + inu[r] * deep / self.metre])
             nb = N[r].copy()
-            N[r] = unit(nb - inn[r] * 0.55)
-            N = np.concatenate([N, unit(-nb - inn[r] * 0.55), -nb])
-            W = np.concatenate([W, W[r], W[r]])
+            V = np.concatenate([V, V[r], V[r] - unit(nl[r]) * th, tip])
+            U = np.concatenate([U, U[r], U[r] + inu[r] * 0.002 / self.metre, U[r] + inu[r] * deep / self.metre])
+            N = np.concatenate([N, unit(nb - inn[r] * 0.9), unit(-nb - inn[r] * 0.55), -nb])
+            W = np.concatenate([W, W[r], W[r], W[r]])
             a1, b1 = back[ea], back[eb]
-            rim = np.concatenate([np.stack([eb, ea, a1 + m1], 1), np.stack([eb, a1 + m1, b1 + m1], 1), np.stack([b1 + m1, a1 + m1, a1 + m2], 1), np.stack([b1 + m1, a1 + m2, b1 + m2], 1)])
+            rim = np.concatenate([np.stack([b1 + m0, a1 + m0, a1 + m1], 1), np.stack([b1 + m0, a1 + m1, b1 + m1], 1), np.stack([b1 + m1, a1 + m1, a1 + m2], 1), np.stack([b1 + m1, a1 + m2, b1 + m2], 1)])
             tri = np.concatenate([tri, rim])
             outer = np.concatenate([outer, np.zeros(len(rim), bool)])
         self._outer.append(outer)
         return V, N, U, W, tri
+
+    @staticmethod
+    def _sides(g):
+        """Per corner edge of the first level: is this face on the side of a seam whose cloth lies on top (front over back, left over right)?"""
+        L = g.levels[0]
+        size = np.array([len(f) for f in g.p.faces])
+        lab = np.repeat(g.p.label, size)
+        s, face, _ = edges_of(L['q'])
+        key = s[:, 0].astype(np.int64) * L['S'].shape[0] + s[:, 1]
+        o = np.argsort(key, kind='stable')
+        i = np.nonzero(key[o][1:] == key[o][:-1])[0]
+        a, b = o[i], o[i + 1]
+        mid = np.asarray(L['S'] @ g.p.a['g'])[L['q']].mean(1)
+        la, lb = lab[face[a]], lab[face[b]]
+        top = np.where(la != lb, la < lb, mid[face[a], 0] > mid[face[b], 0])
+        out = np.zeros(len(key), bool)
+        out[a], out[b] = top, ~top
+        return out
 
     # -------------------------------------------------- texels
     def _paint(self, on, gid, A, U, lines, mpp):
@@ -655,7 +686,7 @@ class Outfit:
         # nearest panel edge of every texel: its kind, its distance, and how far along it we are
         kind = np.full((size, size), -1, np.int8)
         dirx, diry = np.zeros((size, size), np.float32), np.zeros((size, size), np.float32)
-        order = {0: 0, 4: 1, 1: 2, 3: 3, 2: 4}
+        order = {0: 0, 4: 1, 1: 2, 5: 2, 3: 3, 2: 4}
         for a, b, c in sorted(lines, key=lambda x: order[x[2]]):
             p, q = np.array([a[0], 1 - a[1]]) * size, np.array([b[0], 1 - b[1]]) * size
             ln = np.linalg.norm(q - p)
@@ -715,21 +746,30 @@ class Outfit:
                     rd = 1 - np.abs(no(q2[m], (1 / 0.016, 1 / 0.022, 1), 3, 14)) * 5
                     hh += fb['crinkle'] * np.clip(rd, 0, 1) ** 2 * (0.5 + np.clip(mid[m] * 3 + 0.5, 0, 1))
             # seams and hems
-            fold, hem = fb['fold'], fb['hem']
-            seam, edge, fr, tie = e == 1, e == 2, e == 3, e == 4
+            step, hem, style = fb['step'], fb['hem'], fb['seam']
+            top = e == 5                                                       # the side of a seam whose cloth lies on the other
+            seam, edge, fr, tie = (e == 1) | top, e == 2, e == 3, e == 4
+            over = fr & ((R[m, 1] < 0) == (self.b.spec['male'] > 0.5))                  # men button left over right
             pk = no(qs[m], (1 / 0.010, 1 / 0.045, 1), 2, 15)
-            hh += (seam | edge) * pk * (0.0 if hide else 0.0011) * ss(0.028, 0.004, d) * ss(0.0, 0.003, d)
-            hh += seam * fold * 0.45 * ss(0.0076, 0.0056, d) - (seam | tie) * fold * 0.9 * ss(0.0012, 0.0, d)
-            hh += edge * fold * ss(hem + 0.0010, hem - 0.0006, d)
-            over = fr & (R[m, 1] < 0)
-            hh += over * fold * 1.2 * ss(0.0150, 0.0136, d)
-            groove = np.maximum.reduce([(seam | tie) * ss(0.0016, 0.0, d), edge * np.exp(-((d - hem - 0.0005) / 0.0009) ** 2) * 0.6, over * np.exp(-((d - 0.0150) / 0.0010) ** 2)])
+            hh += (seam | edge) * pk * fb['pucker'] * ss(0.028, 0.004, d) * ss(0.0, 0.003, d)
+            hh += edge * step * ss(hem + 0.0010, hem - 0.0006, d) + over * step * 1.6 * ss(0.0150, 0.0136, d)
+            if style == 'plain':                                               # the allowance shows through as a breath, the line is a thread wide
+                hh += seam * (step * 0.22 * ss(0.0105, 0.0065, d) - step * 0.8 * ss(max(0.0011, 1.2 * mpp), 0.0, d))
+                rows = ((edge, hem - 0.0018),)
+            else:
+                band = 0.0066 if style == 'felled' else 0.0080
+                hh += top * step * ss(band + 0.0012, band - 0.0002, d) - ((seam & ~top) | tie) * step * 0.7 * ss(max(0.0011, 1.2 * mpp), 0.0, d)
+                rows = ((top, band - 0.0016), (edge, hem - 0.0024)) + (((top, 0.0016),) if style == 'lapped' or g.fabric == 'canvas' else ())
+            rows += ((over, 0.0118),)
+            groove = np.maximum.reduce([(seam & (style == 'plain')) * ss(max(0.0010, mpp), 0.0, d) * 0.7, ((seam & (style != 'plain')) | tie) * ss(0.0014, 0.0, d), edge * np.exp(-((d - hem - 0.0005) / 0.0009) ** 2) * 0.6,
+                                        over * np.exp(-((d - 0.0150) / 0.0010) ** 2), (top & (style != 'plain')) * np.exp(-((d - 0.0072) / 0.0010) ** 2) * 0.5])
             c *= (1 - (0.45 if hide else 0.30) * groove)[:, None]
             st = np.zeros(m.sum(), np.float32)
-            for on_, at in ((seam, 0.0050), (edge, hem - 0.0024), (over, 0.0118)):
+            for on_, at in rows:
                 st = np.maximum(st, on_ * ss(max(0.0009, 0.8 * mpp), 0.0003, np.abs(d - at)) * ss(0.36, 0.26, np.abs((s / 0.0046) % 1.0 - 0.5)))
+                hh -= on_ * 0.00012 * np.exp(-((d - at) / 0.0011) ** 2)
+            hh += st * 0.00042
             tc = K.lin(L['thread']) if L['thread'] is not None else K.lin(np.clip(np.array(L['color']) * (1.35 if max(L['color']) < 0.5 else 0.78), 0, 1))
-            hh += st * 0.00035 - (seam | edge) * 0.00012 * np.exp(-((d - np.where(seam, 0.0050, hem - 0.0024)) / 0.0011) ** 2) * (1 - st)
             c = F.mix(c, np.broadcast_to(tc, c.shape), st * 0.65)
             # a life: faded and rubbed where cloth stands out, dirty where it lies in folds and near the ground
             lum = c.mean(1, keepdims=True)
@@ -738,7 +778,7 @@ class Outfit:
             knee = np.exp(-((leg[m] - 1.0) / 0.16) ** 2) * (legs[m] > 0.5)
             elbow = np.exp(-((arm[m] - 1.0) / 0.16) ** 2) * (arms[m] > 0.5)
             ridge = ss(4.0, 38.0, cur[m])
-            rub = np.clip(ridge * 0.8 + 0.45 * np.clip(knee + elbow, 0, 1) + 0.55 * edge * ss(0.004, 0.0, d) + (seam | over) * 0.4 * ss(0.0075, 0.0045, d), 0, 1)
+            rub = np.clip(ridge * 0.8 + 0.45 * np.clip(knee + elbow, 0, 1) + 0.55 * edge * ss(0.004, 0.0, d) + ((top & (style != 'plain')) | over) * 0.4 * ss(0.0075, 0.0045, d), 0, 1)
             rub = np.clip(rub * (0.75 + 1.8 * mid[m]) * (0.35 + 1.3 * w), 0, 1)
             if hide:
                 toe = ss(0.55, 0.95, foot[m]) * ss(0.10, 0.02, z)

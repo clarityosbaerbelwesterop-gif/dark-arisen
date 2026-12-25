@@ -152,6 +152,8 @@ class Body:
                 height=1.75, detail={}, expression={}, asymmetry=0.35, seed=1)
 
     def __init__(self, **spec):
+        if set(spec) - set(self.SPEC):
+            raise SystemExit(f'human: a body has no {sorted(set(spec) - set(self.SPEC))}; it knows {sorted(self.SPEC)}')
         self.spec = s = dict(self.SPEC, **spec)
         B = base()
         male = s['male']

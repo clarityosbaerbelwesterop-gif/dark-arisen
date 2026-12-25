@@ -367,6 +367,79 @@ class Fit:
         p.a['out'] = g.normals()
         return p
 
+    def robe(self, hem, join=None, flare=0.12, out=0.010, reach=0.40):
+        """The guide with one skirt instead of two legs, for everything that hangs from the hips: coats, skirts, cassocks, aprons. Below join (m, just
+        under the hip joints) it falls straight from the widest place above it, clear (out) of all that is worn by now, and widens by flare (m of radius
+        per m of drop) down to hem (m above the ground). Where its columns get too wide they split in two.
+        On the skirt: a['robe'] runs from 0 at the join to 1 at the hem, a['ring'] is the way round the guide (Garment.hang() sets the cloth's own),
+        a['root'] the place on the join above; a['free'] = 0..1 lets it swing from there instead of following the legs, a['soft'] = how widely (m)
+        it mixes what the two legs do. A coat open in front and slit behind keeps soft small, a closed skirt needs 0.10."""
+        p, b = self.piece(), self.b
+        z0 = b.hip_z - 0.015 if join is None else join
+        trunk = p.a['arms'] <= 0.5
+        k = (F.smoothstep(z0 + 0.24, z0 + 0.03, p.v[:, 2]) * trunk)[:, None]
+        p.a['cut'] = p.a['cut'] * (1 - k) + p.v * k                                 # no spread legs in the cut of a skirt
+        p.cut(np.where(trunk, p.v[:, 2] - z0, 1.0), 'join')
+        n = len(p.v)
+        p.a['robe'], p.a['ring'], p.a['free'], p.a['soft'], p.a['root'] = np.zeros(n), np.zeros(n), np.zeros(n), np.full(n, 0.028), p.v.copy()
+        chain = p.rim('join')
+        if len(chain) != 1 or chain[0][0] != chain[0][-1]:
+            raise SystemExit(f'tailor: a skirt cannot be joined at {z0:.3f} m, the body is not one ring there ({len(chain)} pieces)')
+        prev = np.array(chain[0][:-1])
+        c = 0.5 * (p.v[prev, :2].min(0) + p.v[prev, :2].max(0))
+        for f in (self.field, self.true, self.skin_field):
+            f.widen([c[0] - 0.62, c[1] - 0.62, f.lo[2]], [c[0] + 0.62, c[1] + 0.62, f.lo[2]])
+        step = np.linalg.norm(np.diff(p.v[np.r_[prev, prev[:1]]], axis=0), axis=1).mean()
+        rows = max(2, int(round((z0 - hem) / (1.1 * step))))
+        turn = np.linspace(0, 2 * math.pi, 96, endpoint=False)
+        ways = np.stack([np.cos(turn), np.sin(turn)], 1)
+        far = np.arange(0.02, reach, 0.004)
+        polar = lambda q: (np.arctan2(q[:, 1] - c[1], q[:, 0] - c[0]), np.linalg.norm(q[:, :2] - c, axis=1))
+        ang, r0 = polar(p.v[prev])
+        o = np.argsort(ang)
+        most = np.interp(turn, ang[o], r0[o] + p.a['cover'][prev][o], period=2 * math.pi)
+        for r in range(1, rows + 1):
+            z = z0 + (hem - z0) * r / rows
+            q = np.stack([np.repeat(c[0] + ways[:, :1] * far, 1, 1).ravel(), (c[1] + ways[:, 1:] * far).ravel(), np.full(96 * len(far), z)], 1)
+            hit = q[self.field.at(q)[0] < 0.002][:, :2]
+            if len(hit) > 3:                                                      # the hull of both legs with all they wear, as a radius per direction
+                h = hit[ConvexHull(hit).vertices] - c
+                e = np.roll(h, -1, 0) - h
+                w = ways[:, 0:1] * e[None, :, 1] - ways[:, 1:2] * e[None, :, 0]
+                t = (h[None, :, 0] * e[None, :, 1] - h[None, :, 1] * e[None, :, 0]) / np.where(np.abs(w) < 1e-9, 1e-9, w)
+                most = np.maximum(most, np.where(w > 1e-9, t, np.inf).min(1) + out)
+            way = np.exp(-0.5 * (np.angle(np.exp(1j * (turn[:, None] - turn[None]))) / 0.16) ** 2)
+            soft = (way @ most) / way.sum(1)
+            rad = np.maximum(soft, most - 0.004) + flare * (z0 - z)
+            a, _ = polar(p.v[prev])
+            wide = 2 * math.pi * rad.mean() / len(prev) > 1.6 * step
+            if wide:                                                              # five-sided faces: the new points sit between the columns
+                nxt = np.roll(prev, -1)
+                i, j, t = np.stack([prev, prev], 1).ravel(), np.stack([prev, nxt], 1).ravel(), np.tile([0.0, 0.5], len(prev))
+            else:
+                i, j, t = prev, prev, np.zeros(len(prev))
+            ids = p._grow(i, j, t)
+            a = np.arctan2(p.v[ids, 1] - c[1], p.v[ids, 0] - c[0])
+            rr = np.interp(a, turn, rad, period=2 * math.pi)
+            v = np.stack([c[0] + rr * np.cos(a), c[1] + rr * np.sin(a), np.full(len(a), z)], 1)
+            p.v[ids], p.a['cut'][ids], p.a['g'][ids] = v, v, v
+            p.a['out'][ids] = np.stack([np.cos(a), np.sin(a), np.zeros(len(a))], 1)
+            for x in ('arms', 'arm', 'legs', 'leg', 'foot', 'cover', 'f'):
+                p.a[x][ids] = 0.0
+            for f in p.flags.values():
+                f[ids] = 0.0
+            p.a['robe'][ids] = r / rows
+            p.a['ring'][ids] = np.linalg.norm(np.roll(v, -1, 0) - v, axis=1).sum()
+            m = len(prev)
+            for k in range(m):
+                k1 = (k + 1) % m
+                p.faces.append((int(prev[k1]), int(prev[k]), int(ids[2 * k]), int(ids[2 * k + 1]), int(ids[(2 * k + 2) % (2 * m)])) if wide else (int(prev[k1]), int(prev[k]), int(ids[k]), int(ids[k1])))
+            p.label = np.concatenate([p.label, np.zeros(m, int)])
+            prev = ids
+        p.flags['foot'] = np.zeros(len(p.v))
+        p.flags['foot'][prev] = 1.0
+        return p
+
     def girth(self, kind, x):
         return np.interp(x, self.zs if kind == 'torso' else self.ts, getattr(self, kind))
 
@@ -431,6 +504,7 @@ class Garment:
         self.start = piece.v + piece.a['out'] * (piece.a['cover'][:, None] + 0.002)
         self.levels = None
         self.creased, self.seed, self.field, self.plan = 1.0, 1, None, None
+        self.gather = np.zeros(n)                                                  # 0..1: cloth drawn together here (into a band): it starts in small folds
         self.smooth_after = 0
         if parent is not None:                                                     # a strip: starts where it is sewn on, lies on the real folds
             self.start, self.field = piece.v.copy(), fit.true
@@ -465,7 +539,14 @@ class Garment:
         """Around-factors from girths: target (m) at the parameters xs; where: per vertex weight."""
         x = self.p.v[:, 2] if kind == 'torso' else self.p.a[kind]
         k = np.interp(x, xs, target) / np.maximum(self.fit.girth(kind, x), 1e-3)
+        where = where * (self.p.a.get('ring', np.zeros(len(self.p.v))) == 0)        # the skirt of a robe has hang()
         self.around = self.around * (1 - where) + np.clip(k, 0.6, 3.5) * where
+
+    def hang(self, zs, target):
+        """Around-factors for the skirt of a robe: its own way round (m) at the heights zs (m, rising)."""
+        ring = self.p.a['ring']
+        m = ring > 0
+        self.around[m] = np.clip(np.interp(self.p.v[m, 2], zs, target) / ring[m], 0.5, 3.5)
 
     # -------------------------------------------------- levels of detail
     def build(self, top=3, uv=True):
@@ -654,6 +735,15 @@ class Garment:
             q3 = (here * 1.0).astype(np.float32)
             for size, amp in ((0.055, 0.0045), (0.022, 0.0018)):
                 s.x = s.x + nz * ((jit.fbm(q3, np.full(3, 1 / size, np.float32), 3, 0.5, 7 * level + int(size * 1000)) - 0.5) * 2 * amp / level)[:, None]
+            ga = S @ self.gather
+            if ga.max() > 0 and level > 1:                                          # as deep as the spare width needs, 3 cm apart, 8 cm further away
+                u = np.zeros((len(s.x), 2))
+                u[q.ravel()] = (L['T'] @ self.uv)[L['t'].ravel()]
+                f3 = (here * 1.0).astype(np.float32)
+                deep = np.sqrt(np.clip(au - 1.02, 0, 0.5)) / math.pi / level ** 0.5
+                for lam, k, sd in ((0.028, ga, 41), (0.075, np.sqrt(ga) * (1 - ga), 43)):
+                    ph = 9.0 * (jit.fbm(f3, np.full(3, 1 / 0.10, np.float32), 2, 0.5, sd + self.seed) - 0.5)
+                    s.x = s.x + nz * (lam * deep * k * (1 + np.sin(2 * math.pi * u[:, 0] / lam + ph)))[:, None]
             s.x = self.settle(s.x, s.near, pin, s.near + 0.0003)
             if tie is not None:
                 s.x[tie >= 0] = self.parent.x[tie[tie >= 0]]
@@ -740,6 +830,10 @@ class Garment:
         S = self.levels[self.level - 1]['S']
         if self.parent is None:
             self.fit.worn(self.x, self.tri, S @ self.p.a['arms'], thick)
+            if 'robe' in self.p.a:                                                 # a skirt hangs too far off the body for that: it goes in as it is
+                on = ((S @ self.p.a['robe']) > 0.01)[self.tri].any(1)
+                used, t = np.unique(self.tri[on], return_inverse=True)
+                self.fit.field.add(self.x[used], t.reshape(-1, 3), thick * 0.5 + 0.0003)
         self.fit.true.add(self.x, self.tri, thick * 0.5 + 0.0003)
         return self
 
@@ -916,37 +1010,64 @@ def roll(shirt, width=0.044, flag='cuff', layers=0.0045):
     return g
 
 
-def shirt(fit, sleeve=1.9, neck=0.05, fabric='linen', loose=1.0, waist=0.28, over=None, top=3):
-    """A pulled-over shirt, wide in body and sleeve, tucked in at the waist. sleeve < 1.8: rolled up to there. neck: depth of the open slit (m)."""
+def shirt(fit, sleeve=1.9, neck=0.05, fabric='linen', loose=1.0, waist=0.28, over=None, tail=None):
+    """A pulled-over shirt, wide in body and sleeve. sleeve < 1.8: rolled up to there. neck: depth of the open slit (m).
+    Tucked in: it is put on before the trousers and drawn together in small folds where their band will lie; waist: the torso fraction that band
+    ends at. over (a zone function like vest_zone): a waistcoat or coat will hide the body, so no folds are cut there at all.
+    tail (m): not tucked in, a smock put on after the trousers that ends this far below the hip joints, slit at the sides."""
     b, L = fit.b, Lines(fit)
     p = fit.piece()
     p.cut(L.sleeve(p, sleeve), 'cuff')
-    zw = fit.z(waist)
-    p.cut(np.where(p.a['arms'] > 0.5, 1.0, p.v[:, 2] - (zw - 0.012)), 'hem')
+    zw = b.hip_z - tail if tail is not None else fit.z(waist)
+    p.cut(np.where(p.a['arms'] > 0.5, 1.0, p.v[:, 2] - (zw if tail is not None else zw - 0.030)), 'hem')
+    if tail is not None:                                                          # open at the sides up to a hand's breadth
+        p.cut(np.where(p.a['arms'] <= 0.5, np.abs(p.v[:, 0] - 0.008) - 0.010 * np.clip((zw + 0.075 - p.v[:, 2]) / 0.05, -1, 1), 1.0), 'slit_side')
     p.cut(L.neck(p), 'neck')
     if neck > 0.015:
         p.cut(L.vee(p, neck, 0.012 + 0.32 * neck, 0.8), 'slit')
     p.cut(L.armhole(p, 0.012, 0.004), 'seam_arm', both=True)
     side_seams(p, L, fit)
+    wrist = sleeve - 0.14 if sleeve > 1.8 else 9.0
+    if sleeve > 1.8:                                                              # a wristband, one strip closed at the seam below
+        lab = p.label.copy()
+        p.label = np.arange(len(p.faces))
+        p.cut(np.where(p.a['arms'] > 0.5, wrist - p.a['arm'], 1.0), 'seam_cuff', both=True)
+        p.label = lab[p.label // 2] + 4 * (np.array([p.a['arm'][list(f)].mean() * (p.a['arms'][list(f)].mean() > 0.5) for f in p.faces]) > wrist)
     g = Garment(fit, p, fabric, 'shirt')
     a = p.a
     st = a.get('strip', np.zeros(len(p.v))) > 0
     arm = F.smoothstep(0.4, 0.7, a['arms'])
     z = p.v[:, 2]
     top_of = np.clip(p.normals()[:, 2], 0, 1)                                     # the yoke lies on the shoulders and stays narrow
-    c = fit.chest
+    c, G = fit.chest, lambda q: float(fit.girth('torso', q))
     neckish = st & (a['arms'] < 0.5)
-    g.widths('torso', [zw - 0.02, zw + 0.03, fit.chest_z - 0.06, fit.chest_z + 0.03, fit.chest_z + 0.12, b.neck_z],
-             np.array([fit.girth('torso', zw) + 0.10, c + 0.10 * loose, c + 0.15 * loose, c + 0.13 * loose, fit.girth('torso', fit.chest_z + 0.12) + 0.06, fit.girth('torso', b.neck_z)]),
+    if tail is not None:                                                          # straight down from the chest, wide enough to walk in
+        hip = max(c, float(np.max(fit.torso[fit.zs < b.hip_z + 0.06])))
+        xs, ws = [zw, b.hip_z + 0.03, fit.z(0.35)], [hip + 0.17 * loose, hip + 0.15 * loose, c + 0.14 * loose]
+    else:
+        xs, ws = [zw - 0.02, zw + 0.005, zw + 0.035, zw + 0.075], [G(zw), G(zw) + 0.006, G(zw + 0.035) + 0.055 * loose, G(zw + 0.075) + 0.12 * loose]     # the folds open out of the band
+    g.widths('torso', xs + [fit.chest_z - 0.06, fit.chest_z + 0.03, fit.chest_z + 0.12, b.neck_z], np.array(ws + [c + 0.15 * loose, c + 0.13 * loose, G(fit.chest_z + 0.12) + 0.06, G(b.neck_z)]),
              (1 - arm) * (1 - 0.85 * F.smoothstep(0.35, 0.8, top_of)))
     g.around[neckish] = 1.02
     u = float(fit.girth('arm', 0.5))
     e = min(sleeve, 1.95)
     cuff = float(fit.girth('arm', e))
-    g.widths('arm', [0.0, 0.35, 1.0, e - 0.25, e], np.array([u + 0.13, u + 0.12, u + 0.10, cuff + 0.11, cuff + (0.05 if sleeve > 1.8 else 0.022)]) + (loose - 1) * 0.1, arm)
-    g.along = 1 + (0.055 if sleeve > 1.8 else 0.015) * arm * ~st + 0.05 * (1 - arm) * F.smoothstep(fit.chest_z, zw, z) * ~st
-    hem = (p.flags['hem'] > 0.99) | ((z < zw + 0.004) & (a['arms'] < 0.5))
-    g.pin[hem] = 1
+    if sleeve > 1.8:
+        g.widths('arm', [0.0, 0.35, 1.0, wrist - 0.12, wrist - 0.01, wrist + 0.01, e], np.array([u + 0.13, u + 0.12, u + 0.10, cuff + 0.12, cuff + 0.10, cuff + 0.030, cuff + 0.030]) + (loose - 1) * np.array([.1, .1, .1, .1, .1, 0, 0]), arm)
+        g.gather = arm * F.smoothstep(wrist - 0.45, wrist - 0.05, a['arm']) * (a['arm'] < wrist + 0.01)
+    else:
+        g.widths('arm', [0.0, 0.35, 1.0, e - 0.25, e], np.array([u + 0.13, u + 0.12, u + 0.10, cuff + 0.11, cuff + 0.022]) + (loose - 1) * 0.1, arm)
+    g.along = 1 + (0.055 if sleeve > 1.8 else 0.015) * arm * ~st + (0.012 if tail is None else 0) * (1 - arm) * F.smoothstep(fit.chest_z, zw, z) * ~st
+    trunk = a['arms'] < 0.5
+    if tail is not None:
+        g.stiff[(p.flags['hem'] > 0.99) | (p.flags['slit_side'] > 0.99)] = 2.0
+    else:                                                                         # drawn into the band: tight inside it, free to stand off further up
+        g.pin[(p.flags['hem'] > 0.99) | ((z < zw - 0.014) & trunk)] = 1
+        up = np.maximum(z - (zw - 0.006), 0)
+        near = trunk & (up < 0.10)
+        g.cinch[near] = 0.0045 + 1.3 * up[near]
+        g.gather = np.maximum(g.gather, (1 - arm) * F.smoothstep(0.20, 0.02, up))
+        g.plan = [(1, [scaled(INFLATE, 0.4), dict(FALL, sway=10.0)]), (2, [scaled(INFLATE, 0.12), dict(FALL, sway=7.0, self_r=0.0045)]), PLAN[2]]
     g.pin[(p.flags['neck'] > 0.99) & ~st] = 1
     if over is not None:                                                          # below a waistcoat there is no room for folds, so none are cut
         zone = np.where(st, -1.0, over(p, L))
@@ -954,12 +1075,14 @@ def shirt(fit, sleeve=1.9, neck=0.05, fabric='linen', loose=1.0, waist=0.28, ove
         k = F.smoothstep(-0.035, 0.010, zone) * (1 - arm)
         g.around = g.around * (1 - k) + np.minimum(g.around, 1.035) * k
         g.along = g.along * (1 - k) + 1.0 * k
+        g.gather = g.gather * (1 - k)
+        g.plan = None
     g.stiff[neckish] = 9.0
     g.shape[neckish] = 0.9
     if sleeve > 1.8:
-        band = a['arm'] > sleeve - 0.16
-        g.cinch[band & (a['arms'] > 0.5)] = 0.004
-        g.stiff[band & (a['arms'] > 0.5)] = 4.0
+        band = (a['arm'] > wrist - 0.02) & (a['arms'] > 0.5)
+        g.cinch[band] = 0.004
+        g.stiff[band] = 5.0
     else:                                                                        # rolled up: the roll grips the forearm, the sleeve bags above it
         p.a['lift'] = np.zeros(len(p.v))
         p.a['lift'][p.flags['cuff'] > 0.99] = 0.0025
@@ -982,10 +1105,13 @@ def vest(fit, fabric='wool', vee=0.13, hem=0.14, fit_ease=1.0, belt=None, top=3)
     front = p.v[:, 0] > 0
     p.cut(np.where(front, np.abs(p.v[:, 1]) - 0.020 * np.clip((zh + 0.022 - p.v[:, 2]) / 0.05, -1, 1), 1.0), 'point')
     p.cut(np.where(np.ones(len(p.v), bool), p.v[:, 0] - 0.004, 0), 'seam_side', both=True)
-    p.cut(np.where(p.v[:, 0] > 0.03, p.v[:, 1], np.where(p.v[:, 0] > 0.004, np.sign(p.v[:, 1] + 1e-9), 1.0)), 'seam_front', both=True)
+    p.cut(p.v[:, 1], 'seam_front', both=True)                                     # the overlap in front, a plain seam down the back
+    back = p.v[:, 0] < 0.004 + 1e-6
+    p.flags['seam_back'] = p.flags['seam_front'] * back
+    p.flags['seam_front'] = p.flags['seam_front'] * ~back
     cx = np.array([p.v[list(f), 0].mean() for f in p.faces])
     cy = np.array([p.v[list(f), 1].mean() for f in p.faces])
-    p.label = np.where(cx < 0.004, 0, np.where(cy > 0, 1, 2))
+    p.label = (cx < 0.004) * 2 + (cy < 0)
     g = Garment(fit, p, fabric, 'vest')
     z = p.v[:, 2]
     up = np.clip(p.normals()[:, 2], 0, 1)
@@ -999,6 +1125,7 @@ def vest(fit, fabric='wool', vee=0.13, hem=0.14, fit_ease=1.0, belt=None, top=3)
     g.stiff = 1 + 2 * edge
     g.cinch[p.flags['armhole'] > 0.99] = 0.0045
     g.cinch[(p.flags['vee'] > 0.99) | (p.flags['neck'] > 0.99)] = 0.006
+    g.pin[(p.flags['neck'] > 0.99) & (p.v[:, 0] < 0.5 * (L.xf + L.xb))] = 1        # cut to the neck, it does not slide down the back
     if belt is not None:
         g.cinch = np.minimum(g.cinch, np.where(np.abs(z - fit.z(belt)) < 0.075, 0.0032 + 0.35 * np.clip(np.abs(z - fit.z(belt)) - 0.030, 0, 1), np.inf))
     return g
@@ -1012,10 +1139,18 @@ def trousers(fit, end=1.9, fabric='canvas', waist=0.3, loose=1.0, tucked=None, b
     p.cut(np.where(p.a['legs'] > 0.5, end - p.a['leg'], 1.0), 'hem')
     p.cut(L.leg_side(p), 'seam_side', both=True)
     p.cut(np.where(p.a['legs'] > 0.98, np.sign(p.a['g'][:, 1]) * 1.0, p.v[:, 1]), 'seam_mid', both=True)
+    mid = p.flags['seam_mid'] > 0.99
+    crotch = p.v[mid, 2].min()
+    p.flags['seam_front'] = (mid & (p.v[:, 0] > 0.02) & (p.v[:, 2] > crotch + 0.055)) * 1.0     # the fly
+    p.cut(p.v[:, 2] - (fit.z(waist) - 0.040), 'seam_band', both=True)
     cx = L.leg_side(p)
     fx = np.array([cx[list(f)].mean() for f in p.faces])
     cy = np.array([p.v[list(f), 1].mean() for f in p.faces])
-    p.label = (fx < 0) * 2 + (cy < 0)
+    cz = np.array([p.v[list(f), 2].mean() for f in p.faces])
+    p.label = np.where(cz > fit.z(waist) - 0.040, 4, (fx < 0) * 2 + (cy < 0))
+    inside = p.v[:, 2] > fit.z(waist) - 0.040 + 1e-5                               # the waistband: one strip all round, open at the fly
+    p.flags['seam_side'][inside] = 0.0
+    p.flags['seam_mid'][inside & (p.v[:, 0] < 0)] = 0.0
     g = Garment(fit, p, fabric, 'trousers')
     a, z = p.a, p.v[:, 2]
     zt = fit.z(waist)
@@ -1171,6 +1306,18 @@ def L_back(p, b):
     y = c[:, 1] + (a[:, 1] - c[:, 1]) * t
     heel = p.v[:, 0] < c[:, 0] + (a[:, 0] - c[:, 0]) * t
     return np.where(heel, p.v[:, 1] - y, np.sign(p.v[:, 1] - y + 1e-9))
+
+
+def on_line(g, name):
+    """Which vertices of the first level lie on a cut: the old ones that did, and the middles of edges running along it. (Reading the flag through the
+    subdivision's weights only works on borders; inside the cloth they mix in both sides.)"""
+    L, f = g.levels[0], g.p.flags.get(name)
+    out = np.zeros(L['S'].shape[0], bool)
+    if f is not None:
+        f = f > 0.99
+        out[:len(f)] = f
+        out[len(f):len(f) + len(L['U'])] = f[L['U']].all(1)
+    return out
 
 
 def tuck(garments, body_field, gap=0.0006, log=True):

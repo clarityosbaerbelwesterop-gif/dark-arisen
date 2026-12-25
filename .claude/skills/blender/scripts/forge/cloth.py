@@ -206,6 +206,15 @@ class Field:
         o.h, o.lo, o.shape, o.D = self.h, self.lo, self.shape, self.D.copy()
         return o
 
+    def widen(self, lo, hi):
+        """Make room: the box reaches at least from lo to hi."""
+        a = np.maximum(np.ceil((self.lo - np.asarray(lo, float)) / self.h), 0).astype(int)
+        b = np.maximum(np.ceil((np.asarray(hi, float) - self.lo) / self.h) + 2 - np.array(self.shape), 0).astype(int)
+        if a.any() or b.any():
+            self.D = np.pad(self.D, [(int(i), int(j)) for i, j in zip(a, b)], constant_values=np.float32(self.BAND))
+            self.lo, self.shape = self.lo - a * self.h, self.D.shape
+        return self
+
     def add(self, v, tri, thick=0.001):
         """Wear a garment: what lies under it counts as inside from now on."""
         v, tri = np.ascontiguousarray(v, float), np.ascontiguousarray(tri, np.int64)
